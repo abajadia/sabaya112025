@@ -7,22 +7,32 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "sync:shopify": "node scripts/sync-shopify.mjs",
+    "mcp:supabase": "dotenv -e .env.mcp node scripts/mcp-supabase.mjs",
+    "supabase:init": "dotenv -e .env.mcp node scripts/init-supabase.mjs"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.58.0",
+    "dompurify": "^3.2.7",
+    "dotenv": "^17.2.3",
+    "exceljs": "^4.4.0",
+    "marked": "^16.3.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.26.2"
   },
   "devDependencies": {
+    "@supabase/mcp-server-postgrest": "^0.1.0",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.1",
     "autoprefixer": "^10.4.20",
+    "dotenv-cli": "^7.4.4",
     "postcss": "^8.4.47",
+    "supabase": "^2.45.5",
     "tailwindcss": "^3.4.10",
     "typescript": "^5.5.4",
-    "vite": "^5.4.6"
+    "vite": "^7.1.7"
   }
 }
-

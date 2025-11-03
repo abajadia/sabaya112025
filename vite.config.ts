@@ -10,7 +10,9 @@ export default defineConfig({
     }
   },
   server: {
-    port: 5175,
+    host: 'localhost',
+    port: 5200,
+    strictPort: true,
     open: true
   }
 })

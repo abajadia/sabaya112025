@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Test Supabase Insert</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body>
+  <h1>Test Supabase Arrivals Insert</h1>
+  <button onclick="testInsert()">Test Insert</button>
+  <button onclick="testFetch()">Test Fetch</button>
+  <pre id="result"></pre>
+
+  <script>
+    const SUPABASE_URL = 'https://jhsdlbgzqcwobszsfkdi.supabase.co'
+    const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Impoc2RsYmd6cWN3b2JzenNma2RpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTc2MTEyMzMsImV4cCI6MjA3MzE4NzIzM30.Nbwk05yKSpDRbhmlC9RpJZf4WFNRHBrAVOqfRLUi6FA'
+
+    const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+
+    async function testFetch() {
+      try {
+        const { data, error } = await supabase
+          .from('inventory_arrivals')
+          .select('*')
+          .limit(5)
+
+        if (error) throw error
+
+        document.getElementById('result').textContent =
+          'Fetch Success:\n' + JSON.stringify(data, null, 2)
+      } catch (error) {
+        document.getElementById('result').textContent =
+          'Fetch Error:\n' + JSON.stringify(error, null, 2)
+      }
+    }
+
+    async function testInsert() {
+      const testPayload = {
+        arrival_type: 'order',
+        arrival_stage: 'draft',
+        product_id: null,
+        supplier_id: null,
+        supplier_name: 'Test Supplier',
+        product_name: 'Test Product',
+        order_reference: 'TEST-001',
+        depot_quantities: { sabaya: 10 },
+        total_quantity: 10,
+        unit_cost: 100,
+        total_cost: 1000,
+        cost_supplier_price: 900,
+        cost_insurance: 0,
+        cost_import_vat: 0,
+        cost_lab_fees: 0,
+        cost_internal_transport: 0,
+        cost_documentation: 0,
+        cost_bank_fees: 0,
+        cost_customs_duties: 0,
+        cost_forwarding_fees: 0,
+        cost_maritime_transport: 0,
+        cost_packaging: 0,
+        cost_units: 10,
+        expected_date: null,
+        refund_amount: null,
+        origin: null,
+        reason: null
+      }
+
+      try {
+        const { data, error } = await supabase
+          .from('inventory_arrivals')
+          .insert([testPayload])
+          .select()
+
+        if (error) throw error
+
+        document.getElementById('result').textContent =
+          'Insert Success:\n' + JSON.stringify(data, null, 2)
+      } catch (error) {
+        document.getElementById('result').textContent =
+          'Insert Error:\n' + JSON.stringify(error, null, 2)
+      }
+    }
+  </script>
+</body>
+</html>
