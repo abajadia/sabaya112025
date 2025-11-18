@@ -20,7 +20,7 @@ export const DEPOT_CONFIGS: Record<DepotId, DepotConfig> = {
     type: 'retail',
     features: ['cart', 'cashRegister', 'loyalty'],
     requiresContact: false,
-    contactCategory: 'E-commerce',
+    contactCategory: 'Beauty',
     paymentMethods: ['cash', 'card', 'transfer'],
     color: 'pink',
     description: 'Ventes au salon de beauté',

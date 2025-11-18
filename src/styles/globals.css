@@ -97,6 +97,16 @@ button.is-minimized .dock-dot, button.is-open .dock-dot { opacity: 0.4; }
   will-change: transform;
 }
 
+.input-no-spinner {
+  -moz-appearance: textfield;
+}
+
+.input-no-spinner::-webkit-inner-spin-button,
+.input-no-spinner::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
 @layer utilities {
   /* Slightly soften the darkest slate text tone to read as dark grey instead of pure black */
   .text-slate-900 {

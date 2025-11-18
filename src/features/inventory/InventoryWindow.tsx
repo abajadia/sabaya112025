@@ -4,6 +4,7 @@ import { MacWindow } from '@/shared/components/window/MacWindow'
 import { Select, type Option } from '@/shared/components/Select'
 import { supabase } from '@/shared/supabase/client'
 import { formatFr } from '@/shared/utils/number'
+const roundQuantity = (value: number): number => Math.round(value * 10000) / 10000
 import { useMacScrollbar } from '@/shared/hooks/useMacScrollbar'
 import { useWallpaperTone } from '@/shared/hooks/useWallpaperTone'
 import { ArrivalFormWindow, type ArrivalFormResult } from '@/features/inventory/ArrivalFormWindow'
@@ -1318,6 +1319,161 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
     }
   }, [])
 
+  const persistArrivalStockDelta = useCallback(
+    async (arrival: ArrivalFormResult) => {
+      if (!arrival?.productId) return
+      const previousRecord = arrival.id ? arrivals.find((record) => record.id === arrival.id) : undefined
+      const previousValidated = previousRecord?.stage === 'validated'
+      const nextValidated = arrival.stage === 'validated'
+      if (!previousValidated && !nextValidated) return
+
+      const depotIds = new Set<string>()
+      Object.keys(previousRecord?.depotQuantities ?? {}).forEach((id) => depotIds.add(id))
+      Object.keys(arrival.depotQuantities ?? {}).forEach((id) => depotIds.add(id))
+      if (!depotIds.size) return
+
+      let stockRow: any = null
+      let stockError: any = null
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const columns = inventoryDepotCostSupportRef.current
+          ? 'product_id,product_name,product_category,sale_price,depot_quantities,depot_alerts,depot_costs,total_quantity,unit_cost,total_cost'
+          : 'product_id,product_name,product_category,sale_price,depot_quantities,depot_alerts,total_quantity,unit_cost,total_cost'
+        const response = await supabase
+          .from('inventory_stock')
+          .select(columns)
+          .eq('product_id', arrival.productId)
+          .maybeSingle()
+        stockRow = response.data
+        stockError = response.error
+        if (stockError && stockError.code === '42703' && inventoryDepotCostSupportRef.current) {
+          inventoryDepotCostSupportRef.current = false
+          continue
+        }
+        break
+      }
+
+      if (stockError) {
+        console.warn('[Inventory] Impossible de lire inventory_stock avant mise à jour', stockError)
+        return
+      }
+
+      const depotMap: Record<string, number> = {}
+      if (stockRow?.depot_quantities && typeof stockRow.depot_quantities === 'object') {
+        Object.entries(stockRow.depot_quantities as Record<string, number>).forEach(([key, value]) => {
+          depotMap[key] = typeof value === 'number' && Number.isFinite(value) ? value : Number(value) || 0
+        })
+      }
+      depots.forEach((depot) => {
+        if (depot.id === 'global') return
+        if (!(depot.id in depotMap)) depotMap[depot.id] = 0
+      })
+
+      let netDelta = 0
+      depotIds.forEach((depotId) => {
+        const prevValue = previousValidated ? Number(previousRecord?.depotQuantities?.[depotId] ?? 0) : 0
+        const nextValue = nextValidated ? Number(arrival.depotQuantities?.[depotId] ?? 0) : 0
+        const delta = roundQuantity(nextValue - prevValue)
+        if (!delta) return
+        depotMap[depotId] = roundQuantity((depotMap[depotId] ?? 0) + delta)
+        netDelta = roundQuantity(netDelta + delta)
+      })
+
+      const existingDepotQuantities =
+        (stockRow?.depot_quantities && typeof stockRow.depot_quantities === 'object'
+          ? (stockRow.depot_quantities as Record<string, number>)
+          : {}) ?? {}
+      const existingDepotCosts =
+        inventoryDepotCostSupportRef.current &&
+        stockRow?.depot_costs &&
+        typeof stockRow.depot_costs === 'object'
+          ? (stockRow.depot_costs as Record<string, number>)
+          : {}
+      const nextDepotCosts: Record<string, number> = {}
+      let aggregatedTotalCost = 0
+      const referencedDepots = new Set<string>([
+        ...Object.keys(existingDepotQuantities),
+        ...Array.from(depotIds),
+      ])
+      depots.forEach((depot) => {
+        if (depot.id === 'global') return
+        referencedDepots.add(depot.id)
+      })
+
+      referencedDepots.forEach((depotId) => {
+        const prevStockQty = Number(existingDepotQuantities[depotId] ?? 0)
+        const prevUnitCost = Number(
+          existingDepotCosts[depotId] ??
+            (typeof stockRow?.unit_cost === 'number' ? stockRow.unit_cost : 0)
+        )
+        const prevTotalCostDepot = roundQuantity(
+          Math.max(prevStockQty, 0) * (Number.isFinite(prevUnitCost) ? prevUnitCost : 0)
+        )
+        const prevArrivalValue = previousValidated ? Number(previousRecord?.depotQuantities?.[depotId] ?? 0) : 0
+        const nextArrivalValue = nextValidated ? Number(arrival.depotQuantities?.[depotId] ?? 0) : 0
+        const delta = roundQuantity(nextArrivalValue - prevArrivalValue)
+
+        let newTotalCostDepot = prevTotalCostDepot
+        if (delta !== 0) {
+          const appliedUnitCost =
+            delta > 0
+              ? (Number.isFinite(arrival.unitCost) ? arrival.unitCost : prevUnitCost)
+              : prevUnitCost
+          newTotalCostDepot = roundQuantity(
+            prevTotalCostDepot + delta * (Number.isFinite(appliedUnitCost) ? (appliedUnitCost as number) : 0)
+          )
+        }
+
+        const newQty = Math.max(0, roundQuantity(prevStockQty + delta))
+        let newUnitCost = newQty > 0 ? roundQuantity(newTotalCostDepot / newQty) : 0
+        if (newQty <= 0) {
+          newTotalCostDepot = 0
+          newUnitCost = 0
+        }
+        aggregatedTotalCost += newTotalCostDepot
+        nextDepotCosts[depotId] = newUnitCost
+        depotMap[depotId] = roundQuantity(newQty)
+      })
+
+      const totalQuantity = roundQuantity(
+        Object.values(depotMap).reduce((sum, qty) => sum + (Number.isFinite(qty) ? qty : 0), 0)
+      )
+      const product = items.find((p) => p.id === arrival.productId)
+      const inputUnitCost = Number.isFinite(arrival.unitCost) ? arrival.unitCost : null
+      const totalCost = roundQuantity(aggregatedTotalCost)
+      let unitCost = typeof stockRow?.unit_cost === 'number' ? stockRow.unit_cost : null
+      if (totalQuantity > 0) {
+        const base = totalCost !== 0 ? totalCost / totalQuantity : inputUnitCost ?? null
+        unitCost = base !== null ? roundQuantity(base) : unitCost
+      } else if (inputUnitCost !== null) {
+        unitCost = inputUnitCost
+      }
+
+      const payload = {
+        product_id: arrival.productId,
+        product_name: product?.name ?? stockRow?.product_name ?? previousRecord?.productName ?? '',
+        product_category: product?.category ?? stockRow?.product_category ?? previousRecord?.productCategory ?? null,
+        sale_price: product?.price ?? stockRow?.sale_price ?? null,
+        depot_quantities: depotMap,
+        depot_alerts: stockRow?.depot_alerts ?? product?.alerts ?? null,
+        depot_costs: nextDepotCosts,
+        total_quantity: totalQuantity,
+        unit_cost: unitCost ?? 0,
+        total_cost: totalCost,
+        updated_at: new Date().toISOString(),
+      }
+
+      if (!inventoryDepotCostSupportRef.current) {
+        delete (payload as any).depot_costs
+      }
+
+      const { error } = await supabase.from('inventory_stock').upsert([payload], { onConflict: 'product_id' })
+      if (error) {
+        console.error('[Inventory] Échec de la mise à jour du stock pour l’arrivage', error)
+      }
+    },
+    [arrivals, depots, items]
+  )
+
   const adjustStocksForTransfer = useCallback(
     (record: TransferRecord, mode: 'apply' | 'revert') => {
       if (!record.productId || !record.fromDepot || !record.toDepot) return
@@ -1392,6 +1548,7 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
   type Stocks = Record<string, Partial<Record<DepotId, StockData>>>
   const [stocks, setStocks] = useState<Stocks>({})
   const stocksRef = useRef<Stocks>({})
+  const inventoryDepotCostSupportRef = useRef(true)
   const [isFullscreen, setIsFullscreen] = useState(false)
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -1483,16 +1640,36 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
   function mapRow(row: any): Product {
     const alerts = typeof row?.stock_alerts === 'object' && row.stock_alerts ? row.stock_alerts : undefined
     const toNum = (v: any) => (typeof v === 'number' ? v : (typeof v === 'string' && v.trim() ? Number(v) : undefined))
+    const resolvePriceSource = () => {
+      if (row?.price !== undefined) return row.price
+      if (row?.price_ttc !== undefined) return row.price_ttc
+      return undefined
+    }
+    const resolveImageSource = () => {
+      if (row?.image !== undefined) return row.image
+      if (row?.image_url !== undefined) return row.image_url
+      return undefined
+    }
     return {
       id: String(row?.id ?? Date.now()),
       name: String(row?.name ?? ''),
       barcode: row?.barcode ?? undefined,
       category: row?.category ?? undefined,
-      price: toNum(row?.price),
+      price: toNum(resolvePriceSource()),
       cost: toNum(row?.cost),
-      image: row?.image ?? undefined,
+      image: resolveImageSource() ?? undefined,
       alerts: alerts ?? undefined,
     }
+  }
+
+  const PRODUCT_COLUMN_VARIANTS = [
+    'id,name,barcode,category,price_ttc,image_url,stock_alerts',
+    'id,name,barcode,category,price,image,stock_alerts',
+  ] as const
+
+  const isMissingColumnError = (error: unknown) => {
+    if (!error || typeof error !== 'object') return false
+    return (error as { code?: string }).code === '42703'
   }
 
   const isUuid = (value: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
@@ -1548,18 +1725,33 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
     ;(async () => {
       const localProducts = readLocalCatalog()
       try {
-        const { data, error } = await supabase
-          .from('products')
-          .select('id,name,barcode,category,price,image,stock_alerts')
-          .order('created_at', { ascending: false })
-          .limit(200)
-        if (error) throw error
-        const remoteProducts = (data || []).map(mapRow)
+        let remoteProducts: Product[] = []
+        let fetchError: unknown = null
+        for (const columns of PRODUCT_COLUMN_VARIANTS) {
+          const { data, error } = await supabase
+            .from('products')
+            .select(columns)
+            .order('created_at', { ascending: false })
+            .limit(200)
+          if (error) {
+            fetchError = error
+            if (isMissingColumnError(error)) {
+              continue
+            }
+            throw error
+          }
+          remoteProducts = (data || []).map(mapRow)
+          break
+        }
+        if (!remoteProducts.length && fetchError) {
+          throw fetchError
+        }
         remoteProductsRef.current = remoteProducts
         const merged = mergeProductLists(remoteProducts, localProducts)
         console.debug('[Inventory] remote count', remoteProducts.length, 'local count', localProducts.length, 'merged count', merged.length)
         setItems(merged.length ? merged : localProducts)
-      } catch {
+      } catch (error) {
+        console.warn('[Inventory] Failed to load catalog products from Supabase', error)
         if (localProducts.length) {
           setItems(localProducts)
         }
@@ -1667,19 +1859,33 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
   // Fetch stock data from Supabase inventory_stock table
   const fetchStockFromSupabase = useCallback(async () => {
     try {
-      const { data, error } = await supabase
-        .from('inventory_stock')
-        .select('product_id, depot_quantities, depot_alerts, unit_cost, total_cost, sale_price')
-        .order('product_id')
+      let includeDepotCosts = inventoryDepotCostSupportRef.current
+      let rows: any[] | null = null
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const columns = includeDepotCosts
+          ? 'product_id, depot_quantities, depot_alerts, depot_costs, unit_cost, total_cost, sale_price'
+          : 'product_id, depot_quantities, depot_alerts, unit_cost, total_cost, sale_price'
+        const { data, error } = await supabase.from('inventory_stock').select(columns).order('product_id')
+        if (error) {
+          if (error.code === '42703' && includeDepotCosts) {
+            inventoryDepotCostSupportRef.current = false
+            includeDepotCosts = false
+            continue
+          }
+          throw error
+        }
+        rows = data ?? []
+        break
+      }
 
-      if (error) throw error
-
-      if (data) {
+      if (rows) {
         const stockMap: Stocks = {}
-        data.forEach((row) => {
+        rows.forEach((row) => {
           const productId = row.product_id
           const depotQuantities = (row.depot_quantities || {}) as Record<string, number>
           const depotAlerts = (row.depot_alerts || {}) as Record<string, number>
+          const depotCosts =
+            row.depot_costs && typeof row.depot_costs === 'object' ? (row.depot_costs as Record<string, number>) : {}
 
           if (!stockMap[productId]) stockMap[productId] = {}
 
@@ -1690,22 +1896,25 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
           const totalQuantity = depotEntries.reduce((sum, [, qty]) => sum + qty, 0)
           const rawTotalCost = typeof row.total_cost === 'number' && Number.isFinite(row.total_cost) ? row.total_cost : null
           const rawUnitCost = typeof row.unit_cost === 'number' && Number.isFinite(row.unit_cost) ? row.unit_cost : null
-          const unitCost = rawUnitCost ?? (totalQuantity > 0 && rawTotalCost !== null ? rawTotalCost / totalQuantity : 0)
+          const fallbackUnitCost =
+            rawUnitCost ?? (totalQuantity > 0 && rawTotalCost !== null ? rawTotalCost / totalQuantity : 0)
           const salePrice = typeof row.sale_price === 'number' && Number.isFinite(row.sale_price) ? row.sale_price : null
 
-          // Répartir le coût total par dépôt pour éviter les duplications lors de l'agrégation
           for (const [depotId, quantity] of depotEntries) {
-            const perDepotTotalCost = quantity * unitCost
+            const perDepotUnitCost =
+              typeof depotCosts[depotId] === 'number' && Number.isFinite(depotCosts[depotId])
+                ? depotCosts[depotId]
+                : fallbackUnitCost
+            const perDepotTotalCost = quantity * perDepotUnitCost
             stockMap[productId][depotId as DepotId] = {
               quantity,
-              unit_cost: unitCost,
+              unit_cost: perDepotUnitCost,
               total_cost: perDepotTotalCost,
               stock_alert: typeof depotAlerts[depotId] === 'number' ? depotAlerts[depotId] : null,
               sale_price: salePrice,
             }
           }
         })
-        console.debug('[Inventory] Stock fetched from Supabase', stockMap)
         setStocks(stockMap)
       }
     } catch (error) {
@@ -2936,9 +3145,17 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
           const depotQty = depotStock?.quantity ?? 0
           productQty += depotQty
 
+          const fallbackPrice = typeof p.price === 'number' && Number.isFinite(p.price) ? p.price : 0
+          const effectiveSalePrice =
+            typeof depotStock?.sale_price === 'number' && Number.isFinite(depotStock.sale_price)
+              ? depotStock.sale_price
+              : fallbackPrice
+
           if (depotStock) {
-            productCost += depotStock.total_cost ?? 0
-            productValue += depotQty * (depotStock.sale_price ?? 0)
+            productCost += depotStock.total_cost ?? (depotQty * (depotStock.unit_cost ?? 0))
+            productValue += depotQty * effectiveSalePrice
+          } else if (depotQty > 0) {
+            productValue += depotQty * fallbackPrice
           }
 
           // Vérifier les alertes dans inventory_stock ou dans product.alerts
@@ -3000,6 +3217,11 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
     const sanitizedTotalQty = Math.max(0, Math.round(payload.totalQuantity))
     const sanitizedDepotQuantities = sanitizeDepotQuantities(payload.depotQuantities)
     const safeCostUnits = payload.costUnits && payload.costUnits > 0 ? payload.costUnits : sanitizedTotalQty
+    const normalizedPayload: ArrivalFormResult = {
+      ...payload,
+      totalQuantity: sanitizedTotalQty,
+      depotQuantities: sanitizedDepotQuantities,
+    }
 
     const coerceUuid = (value?: string) => {
       const trimmed = (value ?? '').trim()
@@ -3046,39 +3268,39 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
     }
 
     const buildRecord = (createdAt: string, id?: string): ArrivalRecord => ({
-      id: id ?? payload.id ?? `arr-${Date.now()}`,
+      id: id ?? normalizedPayload.id ?? `arr-${Date.now()}`,
       createdAt,
-      type: payload.type,
-      stage: payload.stage,
-      productId: payload.productId,
-      productName: product?.name ?? (payload.productId || 'Arrivage'),
+      type: normalizedPayload.type,
+      stage: normalizedPayload.stage,
+      productId: normalizedPayload.productId,
+      productName: product?.name ?? (normalizedPayload.productId || 'Arrivage'),
       productCategory: product?.category,
-      supplierId: payload.supplierId,
-      supplierName: payload.supplierName || '—',
+      supplierId: normalizedPayload.supplierId,
+      supplierName: normalizedPayload.supplierName || '—',
       supplierCompany: (() => {
-        const derived = supplierCompanyLabel(payload.supplierName)
+        const derived = supplierCompanyLabel(normalizedPayload.supplierName)
         return derived === '—' ? undefined : derived
       })(),
-      orderReference: payload.orderReference,
-      depotQuantities: sanitizedDepotQuantities,
-      totalQuantity: sanitizedTotalQty,
-      unitCost: Number.isFinite(payload.unitCost) ? payload.unitCost : 0,
-      totalCost: Number.isFinite(payload.unitCost) ? payload.unitCost * sanitizedTotalQty : 0,
-      expectedDate: payload.expectedDate || undefined,
-      refundAmount: payload.refundAmount ?? undefined,
-      origin: payload.origin || undefined,
-      reason: payload.reason || undefined,
-      costSupplierPrice: payload.costSupplierPrice ?? 0,
-      costInsurance: payload.costInsurance ?? 0,
-      costImportVat: payload.costImportVat ?? 0,
-      costLabFees: payload.costLabFees ?? 0,
-      costInternalTransport: payload.costInternalTransport ?? 0,
-      costDocumentation: payload.costDocumentation ?? 0,
-      costBankFees: payload.costBankFees ?? 0,
-      costCustomsDuties: payload.costCustomsDuties ?? 0,
-      costForwardingFees: payload.costForwardingFees ?? 0,
-      costMaritimeTransport: payload.costMaritimeTransport ?? 0,
-      costPackaging: payload.costPackaging ?? 0,
+      orderReference: normalizedPayload.orderReference,
+      depotQuantities: normalizedPayload.depotQuantities,
+      totalQuantity: normalizedPayload.totalQuantity,
+      unitCost: Number.isFinite(normalizedPayload.unitCost) ? normalizedPayload.unitCost : 0,
+      totalCost: Number.isFinite(normalizedPayload.unitCost) ? normalizedPayload.unitCost * sanitizedTotalQty : 0,
+      expectedDate: normalizedPayload.expectedDate || undefined,
+      refundAmount: normalizedPayload.refundAmount ?? undefined,
+      origin: normalizedPayload.origin || undefined,
+      reason: normalizedPayload.reason || undefined,
+      costSupplierPrice: normalizedPayload.costSupplierPrice ?? 0,
+      costInsurance: normalizedPayload.costInsurance ?? 0,
+      costImportVat: normalizedPayload.costImportVat ?? 0,
+      costLabFees: normalizedPayload.costLabFees ?? 0,
+      costInternalTransport: normalizedPayload.costInternalTransport ?? 0,
+      costDocumentation: normalizedPayload.costDocumentation ?? 0,
+      costBankFees: normalizedPayload.costBankFees ?? 0,
+      costCustomsDuties: normalizedPayload.costCustomsDuties ?? 0,
+      costForwardingFees: normalizedPayload.costForwardingFees ?? 0,
+      costMaritimeTransport: normalizedPayload.costMaritimeTransport ?? 0,
+      costPackaging: normalizedPayload.costPackaging ?? 0,
       costUnits: Math.max(0, Math.round(safeCostUnits)),
     })
 
@@ -3132,16 +3354,19 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
           throw error
         }
 
+        await persistArrivalStockDelta(normalizedPayload)
         await fetchArrivalsFromSupabase()
         // Rafraîchir le stock après l'enregistrement de l'arrivage
         await fetchStockFromSupabase()
       } catch (error) {
         console.error('[Inventory] Failed to sync arrival with Supabase', error)
+        await persistArrivalStockDelta(normalizedPayload)
+        await fetchStockFromSupabase()
         setArrivals((prev) => {
-          if (payload.id) {
+          if (normalizedPayload.id) {
             const updated = prev.map((record) => {
-              if (record.id !== payload.id) return record
-              return buildRecord(record.createdAt, payload.id ?? record.id)
+              if (record.id !== normalizedPayload.id) return record
+              return buildRecord(record.createdAt, normalizedPayload.id ?? record.id)
             })
             return updated.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
           }
@@ -3156,7 +3381,7 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
         setEditingArrival(null)
       }
     })()
-  }, [items, fetchArrivalsFromSupabase, fetchStockFromSupabase, buildArrivalDbPayload, markUnsupportedArrivalColumn])
+  }, [items, fetchArrivalsFromSupabase, fetchStockFromSupabase, buildArrivalDbPayload, markUnsupportedArrivalColumn, persistArrivalStockDelta])
 
   const handleTransferSave = useCallback(async (payload: TransferFormPayload) => {
     const product = items.find((p) => p.id === payload.productId)
@@ -3323,11 +3548,27 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
     setPendingDeletion(record)
   }, [])
 
+  const revertArrivalStockForDeletion = useCallback(
+    async (record: ArrivalRecord) => {
+      if (record.stage !== 'validated') return
+      const base = arrivalRecordToFormInitial(record)
+      const normalized: ArrivalFormResult = {
+        ...base,
+        stage: 'draft',
+        depotQuantities: {},
+        totalQuantity: 0,
+      }
+      await persistArrivalStockDelta(normalized)
+    },
+    [persistArrivalStockDelta]
+  )
+
   const confirmArrivalDelete = useCallback(() => {
     if (!pendingDeletion) return
     const target = pendingDeletion
     void (async () => {
       try {
+        await revertArrivalStockForDeletion(target)
         const { error } = await supabase
           .from('inventory_arrivals')
           .delete()
@@ -3339,11 +3580,12 @@ export function InventoryWindow({ open, openSignal = 0, onClose, editIconSymbol 
       } catch (error) {
         console.error('[Inventory] Failed to delete arrival from Supabase', error)
         setArrivals((prev) => prev.filter((record) => record.id !== target.id))
+        await fetchStockFromSupabase()
       } finally {
         setPendingDeletion(null)
       }
     })()
-  }, [pendingDeletion, fetchArrivalsFromSupabase, fetchStockFromSupabase])
+  }, [pendingDeletion, fetchArrivalsFromSupabase, fetchStockFromSupabase, revertArrivalStockForDeletion])
 
   const cancelArrivalDelete = useCallback(() => {
     setPendingDeletion(null)

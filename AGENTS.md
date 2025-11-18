@@ -1,5 +1,7 @@
 # Repository Guidelines
 
+Adresse-toi TOUJOURS à l'utilisateur en français. Tu peux penser en anglais mais les messages à l'utilisateur doivent TOUJOURS être en français.
+
 ## Project Structure & Module Organization
 - Keep feature code in `src/features/<domain>` and share hooks, utilities, and UI in `src/shared`.
 - Global styling lives under `src/styles` with Tailwind configured through `src/styles/globals.css`.

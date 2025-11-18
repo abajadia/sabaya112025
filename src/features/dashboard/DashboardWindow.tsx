@@ -5,6 +5,7 @@ import { useMacScrollbar } from '@/shared/hooks/useMacScrollbar'
 import { supabase } from '@/shared/supabase/client'
 import { formatFr } from '@/shared/utils/number'
 import { bounceDockIcon, setDockMinimized, setDockOpen } from '@/shared/dock/dockState'
+import { normalizeSaleLineItems } from '@/shared/api/pos'
 
 type DashboardWindowProps = {
   open: boolean
@@ -22,6 +23,7 @@ type SalesRow = {
   sale_date: string
   depot_id: string | null
   payment_method: string | null
+  line_items?: unknown
 }
 
 type SaleLineRow = {
@@ -590,8 +592,6 @@ export function DashboardWindow({ open, openSignal = 0, onClose }: DashboardWind
 
         if (salesError) throw salesError
         const salesData = (salesRaw ?? []) as SalesRow[]
-        const saleIds = salesData.map((sale) => sale.id).filter(Boolean)
-
         const [productsRes, arrivalsRes, stockRes, transfersRes, cashRes] = await Promise.all([
           supabase.from('products').select('id,name,shopify_name,category,price'),
           supabase
@@ -617,19 +617,19 @@ export function DashboardWindow({ open, openSignal = 0, onClose }: DashboardWind
         if (transfersRes.error) throw transfersRes.error
         if (cashRes.error) throw cashRes.error
 
-        let saleLines: SaleLineRow[] = []
-        if (saleIds.length > 0) {
-          const chunkSize = 99
-          for (let idx = 0; idx < saleIds.length; idx += chunkSize) {
-            const chunk = saleIds.slice(idx, idx + chunkSize)
-            const { data: chunkData, error: chunkError } = await supabase
-              .from('sale_lines')
-              .select('sale_id,product_id,pack_id,total_price,quantity,unit_price,product_name')
-              .in('sale_id', chunk)
-            if (chunkError) throw chunkError
-            if (chunkData) saleLines = saleLines.concat((chunkData as SaleLineRow[]))
-          }
-        }
+        const saleLines: SaleLineRow[] = salesData.flatMap((sale) => {
+          const saleId = String(sale.id)
+          const lines = normalizeSaleLineItems(sale.line_items, saleId)
+          return lines.map((line) => ({
+            sale_id: saleId,
+            product_id: line.product_id ?? null,
+            pack_id: line.pack_id ?? null,
+            total_price: line.total_price ?? 0,
+            quantity: line.quantity ?? 0,
+            unit_price: line.unit_price ?? 0,
+            product_name: line.product_name ?? null,
+          }))
+        })
 
         if (cancelled) return
         const dashboardData = computeDashboardData({

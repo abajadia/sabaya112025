@@ -1,4 +1,19 @@
 import { spawn } from 'node:child_process';
+import { readFileSync, existsSync } from 'node:fs';
+import { parse as parseEnv } from 'dotenv';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const envPath = path.resolve(here, '../.env.mcp');
+if (existsSync(envPath)) {
+  const parsed = parseEnv(readFileSync(envPath));
+  for (const [key, value] of Object.entries(parsed)) {
+    if (process.env[key] === undefined) {
+      process.env[key] = value;
+    }
+  }
+}
 
 const { SUPABASE_URL, SUPABASE_KEY } = process.env;
 const schema = process.env.SUPABASE_SCHEMA ?? 'public';

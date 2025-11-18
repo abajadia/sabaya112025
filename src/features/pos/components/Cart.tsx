@@ -1,17 +1,21 @@
-import { useMemo } from 'react'
-import type { CartLine, Contact, ContactCategory, PaymentMethod } from '@/shared/pos/types'
+import { useEffect, useMemo, useState } from 'react'
+import type { CartLine, Contact, ContactCategory, DepotId, PaymentMethod } from '@/shared/pos/types'
 import { formatFr } from '@/shared/utils/number'
 import { useMacScrollbar } from '@/shared/hooks/useMacScrollbar'
+import type { WholesaleDiscountBreakdown } from '@/shared/pos/discounts'
+import { computeCartTotals, getLineDiscountAmount, getLineDiscountPct, clampPercentage } from '@/shared/pos/cartTotals'
 import { CartContactSelector } from './CartContactSelector'
 
 type Props = {
   cart: CartLine[]
+  depotId: DepotId
   discountPct: number
   notes: string
   paymentMethod?: PaymentMethod
   paymentOptions: { id: PaymentMethod; label: string }[]
-  onUpdateQuantity: (productId: string, delta: number) => void
+  onUpdateQuantity: (productId: string, quantity: number) => void
   onRemoveLine: (productId: string) => void
+  onSetLineDiscount: (productId: string, pct: number | null) => void
   onSetDiscount: (pct: number) => void
   onSetNotes: (notes: string) => void
   onSetPaymentMethod: (method: PaymentMethod) => void
@@ -26,12 +30,14 @@ type Props = {
 
 export function Cart({
   cart,
+  depotId,
   discountPct,
   notes,
   paymentMethod,
   paymentOptions,
   onUpdateQuantity,
   onRemoveLine,
+  onSetLineDiscount,
   onSetDiscount,
   onSetNotes,
   onSetPaymentMethod,
@@ -44,19 +50,38 @@ export function Cart({
   contactRequired = false,
 }: Props) {
   const cartScrollbar = useMacScrollbar({ dependencies: [cart, discountPct, notes] })
+  const [quantityInputs, setQuantityInputs] = useState<Record<string, string>>({})
+  const [editingProductId, setEditingProductId] = useState<string | null>(null)
 
-  const subtotal = useMemo(() => {
-    return cart.reduce((sum, line) => sum + (line.product.price || 0) * line.quantity, 0)
-  }, [cart])
+  const [lineDiscountInputs, setLineDiscountInputs] = useState<Record<string, string>>({})
+  const [editingDiscountProductId, setEditingDiscountProductId] = useState<string | null>(null)
+  const [manualDiscountInput, setManualDiscountInput] = useState<string>(() => String(discountPct ?? 0))
+  const [manualDiscountFocused, setManualDiscountFocused] = useState(false)
 
-  const discountAmount = useMemo(() => {
-    const pct = Math.min(Math.max(discountPct, 0), 100)
-    return subtotal * (pct / 100)
-  }, [discountPct, subtotal])
+  const cartTotals = useMemo(
+    () => computeCartTotals({ cart, contact: selectedContact, depotId, manualDiscountPct: discountPct }),
+    [cart, selectedContact, depotId, discountPct]
+  )
 
-  const total = useMemo(() => {
-    return Math.max(0, subtotal - discountAmount)
-  }, [subtotal, discountAmount])
+  const { subtotal, wholesaleDiscount, productDiscountAmount, manualDiscountAmount, totalDiscountAmount, total } =
+    cartTotals
+
+  const wholesaleDiscountDetails = useMemo(() => {
+    if (!wholesaleDiscount.breakdown.length) return ''
+    return wholesaleDiscount.breakdown
+      .map(
+        (entry) =>
+          `${entry.productName} ×${entry.quantity} — ${entry.discountPct}% (−${formatFr(entry.discountAmount, 2)} DH)`
+      )
+      .join('\n')
+  }, [wholesaleDiscount.breakdown])
+
+  const wholesaleDiscountByProductId = useMemo(() => {
+    return wholesaleDiscount.breakdown.reduce<Record<string, WholesaleDiscountBreakdown>>((acc, entry) => {
+      acc[entry.productId] = entry
+      return acc
+    }, {})
+  }, [wholesaleDiscount.breakdown])
 
   const articleCount = useMemo(() => cart.reduce((sum, line) => sum + line.quantity, 0), [cart])
 
@@ -64,8 +89,183 @@ export function Cart({
     return `${formatFr(value, 2)} DH`
   }
 
+  function formatPercent(value: number) {
+    const decimals = Number.isInteger(value) ? 0 : 1
+    return formatFr(value, decimals)
+  }
+
   const hasItems = cart.length > 0
   const showContactSelector = contactSelectorEnabled || !!selectedContact
+
+  useEffect(() => {
+    setQuantityInputs((prev) => {
+      let changed = false
+      const next: Record<string, string> = { ...prev }
+      const productIds = new Set(cart.map((line) => line.product.id))
+      Object.keys(next).forEach((productId) => {
+        if (!productIds.has(productId)) {
+          delete next[productId]
+          changed = true
+        }
+      })
+      cart.forEach((line) => {
+        const key = line.product.id
+        if (editingProductId === key) return
+        const quantityString = String(line.quantity)
+        if (next[key] !== quantityString) {
+          next[key] = quantityString
+          changed = true
+        }
+      })
+      return changed ? next : prev
+    })
+  }, [cart, editingProductId])
+
+  function handleQuantityInput(productId: string, value: string) {
+    setQuantityInputs((prev) => ({ ...prev, [productId]: value }))
+    if (!value.trim()) return
+    const parsed = Number(value)
+    if (!Number.isFinite(parsed)) return
+    const nextQuantity = Math.max(1, Math.round(parsed))
+    onUpdateQuantity(productId, nextQuantity)
+  }
+
+  function handleQuantityFocus(productId: string) {
+    setEditingProductId(productId)
+  }
+
+  function handleQuantityBlur(productId: string) {
+    const line = cart.find((item) => item.product.id === productId)
+    setEditingProductId((current) => (current === productId ? null : current))
+    if (!line) {
+      setQuantityInputs((prev) => {
+        if (!(productId in prev)) return prev
+        const next = { ...prev }
+        delete next[productId]
+        return next
+      })
+      return
+    }
+    setQuantityInputs((prev) => {
+      const currentValue = prev[productId]
+      const next = { ...prev }
+      if (!currentValue || !currentValue.trim()) {
+        next[productId] = String(line.quantity)
+        return next
+      }
+      const parsed = Number(currentValue)
+      if (!Number.isFinite(parsed)) {
+        next[productId] = String(line.quantity)
+        return next
+      }
+      const normalizedQuantity = Math.max(1, Math.round(parsed))
+      if (normalizedQuantity !== line.quantity) {
+        onUpdateQuantity(productId, normalizedQuantity)
+      }
+      next[productId] = String(normalizedQuantity)
+      return next
+    })
+  }
+
+  useEffect(() => {
+    setLineDiscountInputs((prev) => {
+      let changed = false
+      const next: Record<string, string> = { ...prev }
+      const productIds = new Set(cart.map((line) => line.product.id))
+      Object.keys(next).forEach((productId) => {
+        if (!productIds.has(productId)) {
+          delete next[productId]
+          changed = true
+        }
+      })
+      cart.forEach((line) => {
+        const key = line.product.id
+        if (editingDiscountProductId === key) return
+        const pct = getLineDiscountPct(line)
+        const value = pct > 0 ? String(pct) : ''
+        if (next[key] !== value) {
+          next[key] = value
+          changed = true
+        }
+      })
+      return changed ? next : prev
+    })
+  }, [cart, editingDiscountProductId])
+
+  useEffect(() => {
+    if (manualDiscountFocused) return
+    setManualDiscountInput((discountPct ?? 0).toString())
+  }, [discountPct, manualDiscountFocused])
+
+  function handleLineDiscountInput(productId: string, value: string) {
+    setLineDiscountInputs((prev) => ({ ...prev, [productId]: value }))
+  }
+
+  function handleLineDiscountFocus(productId: string) {
+    setEditingDiscountProductId(productId)
+  }
+
+  function handleLineDiscountBlur(productId: string) {
+    setEditingDiscountProductId((current) => (current === productId ? null : current))
+    setLineDiscountInputs((prev) => {
+      const currentValue = prev[productId]
+      const next = { ...prev }
+      if (!currentValue || !currentValue.trim()) {
+        next[productId] = ''
+        onSetLineDiscount(productId, null)
+        return next
+      }
+      const parsed = Number(currentValue)
+      if (!Number.isFinite(parsed)) {
+        next[productId] = ''
+        onSetLineDiscount(productId, null)
+        return next
+      }
+      const normalized = clampPercentage(parsed)
+      if (!(normalized > 0)) {
+        next[productId] = ''
+        onSetLineDiscount(productId, null)
+        return next
+      }
+      const normalizedString = String(normalized)
+      next[productId] = normalizedString
+      onSetLineDiscount(productId, normalized)
+      return next
+    })
+  }
+
+  function handleManualDiscountChange(value: string) {
+    setManualDiscountInput(value)
+    if (!value.trim()) {
+      onSetDiscount(0)
+      return
+    }
+    const parsed = Number(value)
+    if (!Number.isFinite(parsed)) return
+    onSetDiscount(clampPercentage(parsed))
+  }
+
+  function handleManualDiscountFocus() {
+    setManualDiscountFocused(true)
+  }
+
+  function handleManualDiscountBlur() {
+    setManualDiscountFocused(false)
+    setManualDiscountInput((current) => {
+      if (!current.trim()) {
+        onSetDiscount(0)
+        return ''
+      }
+      const parsed = Number(current)
+      if (!Number.isFinite(parsed)) {
+        onSetDiscount(0)
+        return '0'
+      }
+      const normalized = clampPercentage(parsed)
+      onSetDiscount(normalized)
+      return String(normalized)
+    })
+  }
 
   return (
     <div className="flex flex-col">
@@ -95,77 +295,132 @@ export function Cart({
             onScroll={cartScrollbar.handleScroll}
           >
             <div className="space-y-2.5">
-              {cart.map((line) => (
-                <div
-                  key={line.product.id}
-                  className="rounded-xl border border-white/50 bg-white/65 px-1.5 py-1.5 backdrop-blur transition-colors hover:bg-white/75"
-                >
-                  <div className="flex gap-2.5 items-center">
-                    <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-slate-100/80 ring-1 ring-white/60 shadow-sm flex items-center justify-center">
-                      {line.product.image ? (
-                        <img
-                          src={line.product.image}
-                          alt={line.product.name}
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        <span className="msr text-[18px] text-slate-400">inventory_2</span>
-                      )}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex flex-1 items-center gap-1.5 truncate">
-                          <span
-                            className="text-[12px] font-medium text-slate-800 truncate"
-                            title={line.product.name}
-                          >
-                            {line.product.name}
-                          </span>
-                          {line.product.isPack ? (
-                            <span className="inline-flex shrink-0 items-center rounded-full bg-purple-50 px-2 py-[1px] text-[9px] font-semibold uppercase tracking-[0.05em] text-purple-600">
-                              Pack
-                            </span>
-                          ) : null}
-                        </div>
-                        <button
-                          type="button"
-                          className="msr text-[15px] text-slate-400 transition-colors hover:text-rose-500"
-                          onClick={() => onRemoveLine(line.product.id)}
-                          aria-label={`Retirer ${line.product.name}`}
-                        >
-                          close
-                        </button>
+              {cart.map((line) => {
+                const lineWholesaleDiscount = wholesaleDiscountByProductId[line.product.id]
+                const manualLineDiscountPct = getLineDiscountPct(line)
+                const manualLineDiscountAmount = getLineDiscountAmount(line)
+                const discountInputValue =
+                  lineDiscountInputs[line.product.id] ?? (manualLineDiscountPct ? String(manualLineDiscountPct) : '')
+                const isWholesaleLine = Boolean(lineWholesaleDiscount)
+                const isEditingLineDiscount = editingDiscountProductId === line.product.id
+                return (
+                  <div
+                    key={line.product.id}
+                    className="rounded-xl border border-white/50 bg-white/65 px-1.5 py-1.5 backdrop-blur transition-colors hover:bg-white/75"
+                  >
+                    <div className="flex gap-2.5 items-center">
+                      <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-slate-100/80 ring-1 ring-white/60 shadow-sm flex items-center justify-center">
+                        {line.product.image ? (
+                          <img
+                            src={line.product.image}
+                            alt={line.product.name}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <span className="msr text-[18px] text-slate-400">inventory_2</span>
+                        )}
                       </div>
-                      <div className="mt-1.5 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <div className="flex items-center rounded-lg border border-slate-300/60 bg-white/85 text-[11px] shadow-sm">
-                            <button
-                              type="button"
-                              className="h-5 w-5 rounded-l-lg text-slate-500 transition hover:bg-slate-100/60 flex items-center justify-center"
-                              onClick={() => onUpdateQuantity(line.product.id, -1)}
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-1 items-center gap-1.5 truncate">
+                            <span
+                              className="text-[12px] font-medium text-slate-800 truncate"
+                              title={line.product.name}
                             >
-                              <span className="msr text-[13px]">remove</span>
-                            </button>
-                            <span className="w-6 text-center font-medium text-slate-700 text-[11px]">
-                              {line.quantity}
+                              {line.product.name}
                             </span>
-                            <button
-                              type="button"
-                              className="h-5 w-5 rounded-r-lg text-slate-500 transition hover:bg-slate-100/60 flex items-center justify-center"
-                              onClick={() => onUpdateQuantity(line.product.id, 1)}
-                            >
-                              <span className="msr text-[13px]">add</span>
-                            </button>
+                            {line.product.isPack ? (
+                              <span className="inline-flex shrink-0 items-center rounded-full bg-purple-50 px-2 py-[1px] text-[9px] font-semibold uppercase tracking-[0.05em] text-purple-600">
+                                Pack
+                              </span>
+                            ) : null}
                           </div>
+                          <button
+                            type="button"
+                            className="msr text-[15px] text-slate-400 transition-colors hover:text-rose-500"
+                            onClick={() => onRemoveLine(line.product.id)}
+                            aria-label={`Retirer ${line.product.name}`}
+                          >
+                            close
+                          </button>
                         </div>
-                        <span className="text-[12px] font-semibold text-slate-800 whitespace-nowrap">
-                          {formatCurrency((line.product.price || 0) * line.quantity)}
-                        </span>
+                        <div className="mt-1.5 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <div className="flex items-center rounded-lg border border-slate-300/60 bg-white/85 text-[11px] shadow-sm">
+                              <button
+                                type="button"
+                                className="h-5 w-5 rounded-l-lg text-slate-500 transition hover:bg-slate-100/60 flex items-center justify-center"
+                                onClick={() => onUpdateQuantity(line.product.id, line.quantity - 1)}
+                              >
+                                <span className="msr text-[13px]">remove</span>
+                              </button>
+                              <input
+                                type="number"
+                                min={1}
+                                step={1}
+                                inputMode="numeric"
+                                aria-label={`Quantité pour ${line.product.name}`}
+                                className="h-5 w-9 appearance-none bg-transparent text-center text-[11px] font-medium text-slate-700 input-no-spinner focus:outline-none focus:ring-1 focus:ring-slate-400"
+                              value={quantityInputs[line.product.id] ?? String(line.quantity)}
+                              onChange={(event) => handleQuantityInput(line.product.id, event.target.value)}
+                              onFocus={() => handleQuantityFocus(line.product.id)}
+                              onBlur={() => handleQuantityBlur(line.product.id)}
+                              />
+                              <button
+                                type="button"
+                                className="h-5 w-5 rounded-r-lg text-slate-500 transition hover:bg-slate-100/60 flex items-center justify-center"
+                                onClick={() => onUpdateQuantity(line.product.id, line.quantity + 1)}
+                              >
+                                <span className="msr text-[13px]">add</span>
+                              </button>
+                            </div>
+                            {isWholesaleLine ? (
+                              <span
+                                className="inline-flex items-center rounded-full bg-emerald-50/90 px-2 py-[1px] text-[9px] font-semibold uppercase tracking-[0.05em] text-emerald-600 shadow-[inset_0_0_0_1px_rgba(16,185,129,0.25)]"
+                                title={`Remise grossiste −${formatPercent(lineWholesaleDiscount.discountPct)}% (−${formatCurrency(lineWholesaleDiscount.discountAmount)})`}
+                              >
+                                −{formatPercent(lineWholesaleDiscount.discountPct)}%
+                              </span>
+                            ) : isEditingLineDiscount || !manualLineDiscountPct ? (
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step={0.5}
+                                placeholder="−%"
+                                value={discountInputValue}
+                                onChange={(event) => handleLineDiscountInput(line.product.id, event.target.value)}
+                                onFocus={() => handleLineDiscountFocus(line.product.id)}
+                                onBlur={() => handleLineDiscountBlur(line.product.id)}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault()
+                                    event.currentTarget.blur()
+                                  }
+                                }}
+                                autoFocus={isEditingLineDiscount}
+                                className="h-5 w-12 rounded-lg border border-slate-300/60 bg-white/85 px-1 text-center text-[10px] font-semibold uppercase tracking-[0.05em] text-blue-600 outline-none transition placeholder:text-slate-400 focus:border-blue-400 focus:bg-white input-no-spinner"
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                className="inline-flex items-center rounded-full bg-blue-50/90 px-2 py-[1px] text-[9px] font-semibold uppercase tracking-[0.05em] text-blue-600 shadow-[inset_0_0_0_1px_rgba(59,130,246,0.25)] transition hover:bg-blue-50"
+                                title={`Remise personnalisée −${formatPercent(manualLineDiscountPct)}% (−${formatCurrency(manualLineDiscountAmount)})`}
+                                onClick={() => setEditingDiscountProductId(line.product.id)}
+                              >
+                                −{formatPercent(manualLineDiscountPct)}%
+                              </button>
+                            )}
+                          </div>
+                          <span className="text-[12px] font-semibold text-slate-800 whitespace-nowrap">
+                            {formatCurrency((line.product.price || 0) * line.quantity)}
+                          </span>
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           </div>
           {cartScrollbar.scrollMetrics.canScroll ? (
@@ -206,9 +461,17 @@ export function Cart({
             type="number"
             min={0}
             max={100}
-            value={discountPct}
-            onChange={(e) => onSetDiscount(Number(e.target.value))}
-            className="h-8 w-full rounded-lg border border-slate-300/50 bg-white/80 px-2.5 text-[12px] text-slate-700 outline-none transition focus:border-blue-400 focus:bg-white"
+            value={manualDiscountInput}
+            onChange={(e) => handleManualDiscountChange(e.target.value)}
+            onFocus={handleManualDiscountFocus}
+            onBlur={handleManualDiscountBlur}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                event.currentTarget.blur()
+              }
+            }}
+            className="input-no-spinner h-8 w-full rounded-lg border border-slate-300/50 bg-white/80 px-2.5 text-[12px] text-slate-700 outline-none transition focus:border-blue-400 focus:bg-white"
           />
         </div>
 
@@ -230,9 +493,24 @@ export function Cart({
             <span className="text-slate-600">Sous-total</span>
             <span className="font-medium text-slate-700">{formatCurrency(subtotal)}</span>
           </div>
+          {wholesaleDiscount.amount > 0 ? (
+            <div
+              className="flex items-center justify-between text-[11px] px-3 text-emerald-600"
+              title={wholesaleDiscountDetails || undefined}
+            >
+              <span>Remise grossiste</span>
+              <span className="font-medium">−{formatCurrency(wholesaleDiscount.amount)}</span>
+            </div>
+          ) : null}
+          {productDiscountAmount > 0 ? (
+            <div className="flex items-center justify-between text-[11px] px-3 text-blue-600">
+              <span>Remise produit</span>
+              <span className="font-medium">−{formatCurrency(productDiscountAmount)}</span>
+            </div>
+          ) : null}
           <div className="flex items-center justify-between text-[11px] px-3">
-            <span className="text-slate-600">Remise</span>
-            <span className="font-medium text-slate-700">−{formatCurrency(discountAmount)}</span>
+            <span className="text-slate-600">Remise manuelle</span>
+            <span className="font-medium text-slate-700">−{formatCurrency(manualDiscountAmount)}</span>
           </div>
           <div className="pt-2 mt-2 border-t border-slate-200/50 flex items-center justify-between text-[12px] font-semibold text-slate-900 px-3">
             <span>Total</span>

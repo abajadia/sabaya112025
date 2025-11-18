@@ -3,6 +3,31 @@ import { supabase } from '@/shared/supabase/client'
 
 export type GlassLevel = 'veryLow' | 'low' | 'medium' | 'high' | 'veryHigh'
 
+export type NotificationKey =
+  | 'dailyDigest'
+  | 'weeklyDigest'
+  | 'lowStock'
+  | 'purchaseDeliveries'
+  | 'invoiceReminders'
+  | 'cashAlerts'
+  | 'copilotSuggestions'
+  | 'teamApprovals'
+
+export type NotificationPreferences = Record<NotificationKey, boolean>
+
+const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  dailyDigest: true,
+  weeklyDigest: false,
+  lowStock: true,
+  purchaseDeliveries: true,
+  invoiceReminders: true,
+  cashAlerts: true,
+  copilotSuggestions: false,
+  teamApprovals: true,
+}
+
+const NOTIFICATION_KEYS = Object.keys(DEFAULT_NOTIFICATION_PREFERENCES) as NotificationKey[]
+
 export const DEFAULT_WALLPAPER = 'https://images.unsplash.com/photo-1470770841072-f978cf4d019e?q=80&w=2069&auto=format&fit=crop'
 
 type Settings = {
@@ -10,6 +35,7 @@ type Settings = {
   wallpaper: string
   customWallpapers: string[]
   avatarUrl: string | null
+  notifications: NotificationPreferences
 }
 
 type WallpaperRow = {
@@ -20,7 +46,24 @@ type WallpaperRow = {
 }
 
 const STORAGE_KEY = 'app_settings'
-const DEFAULT: Settings = { glass: 'medium', wallpaper: DEFAULT_WALLPAPER, customWallpapers: [], avatarUrl: null }
+const DEFAULT: Settings = {
+  glass: 'medium',
+  wallpaper: DEFAULT_WALLPAPER,
+  customWallpapers: [],
+  avatarUrl: null,
+  notifications: { ...DEFAULT_NOTIFICATION_PREFERENCES },
+}
+
+function parseNotificationPreferences(value: unknown): NotificationPreferences {
+  const next: NotificationPreferences = { ...DEFAULT_NOTIFICATION_PREFERENCES }
+  if (value && typeof value === 'object') {
+    for (const key of NOTIFICATION_KEYS) {
+      const candidate = (value as Record<string, unknown>)[key]
+      if (typeof candidate === 'boolean') next[key] = candidate
+    }
+  }
+  return next
+}
 
 const uniqueList = (values: string[]): string[] => Array.from(new Set(values.filter(Boolean)))
 
@@ -41,10 +84,11 @@ function load(): Settings {
         wallpaper: typeof parsed.wallpaper === 'string' ? parsed.wallpaper : DEFAULT_WALLPAPER,
         customWallpapers: Array.isArray(parsed.customWallpapers) ? parsed.customWallpapers.filter((s: any) => typeof s === 'string') : [],
         avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl : null,
+        notifications: parseNotificationPreferences(parsed.notifications),
       }
     }
   } catch {}
-  return DEFAULT
+  return { ...DEFAULT, notifications: { ...DEFAULT_NOTIFICATION_PREFERENCES } }
 }
 
 let state: Settings = DEFAULT
@@ -195,6 +239,28 @@ export async function addWallpaper(src: string, options?: { skipRemote?: boolean
 
 export function setAvatar(url: string | null) {
   state = { ...state, avatarUrl: url }
+  persist()
+  emit()
+}
+
+export function setNotificationPreference(key: NotificationKey, enabled: boolean) {
+  state = {
+    ...state,
+    notifications: { ...state.notifications, [key]: enabled },
+  }
+  persist()
+  emit()
+}
+
+export function setNotificationPreferences(input: Partial<Record<NotificationKey, boolean>>) {
+  const updates: Partial<NotificationPreferences> = {}
+  for (const key of NOTIFICATION_KEYS) {
+    if (typeof input[key] === 'boolean') updates[key] = input[key] as boolean
+  }
+  state = {
+    ...state,
+    notifications: { ...state.notifications, ...updates },
+  }
   persist()
   emit()
 }

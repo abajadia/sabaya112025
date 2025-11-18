@@ -4,6 +4,7 @@ import { Select } from '@/shared/components/Select'
 import type { Option } from '@/shared/components/Select'
 import { NumberInput } from '@/shared/components/NumberInput'
 import { formatFr } from '@/shared/utils/number'
+import { useAuth } from '@/shared/auth/AuthProvider'
 import { supabase } from '@/shared/supabase/client'
 import { useMacScrollbar } from '@/shared/hooks/useMacScrollbar'
 import { createPortal } from 'react-dom'
@@ -24,6 +25,7 @@ type Product = {
   id: string
   name: string
   shopify_name?: string
+  shopifyAliases?: string[]
   barcode?: string
   category?: string
   supplier?: string
@@ -125,7 +127,34 @@ type CropState = {
   box: number
 }
 
+const normalizeAliasList = (value: unknown): string[] => {
+  if (!value) return []
+  const entries = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+    ? [value]
+    : []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const entry of entries) {
+    const raw =
+      typeof entry === 'string'
+        ? entry
+        : typeof (entry as { alias?: string })?.alias === 'string'
+        ? (entry as { alias?: string }).alias ?? ''
+        : ''
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(trimmed)
+  }
+  return result
+}
+
 export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
+  const { session, loading: authLoading } = useAuth()
   const [minimized, setMinimized] = useState(false)
   const [query, setQuery] = useState('')
   const [products, setProducts] = useState<Product[]>([])
@@ -151,8 +180,10 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
   const [filterPopoverMetrics, setFilterPopoverMetrics] = useState<FilterPopoverMetrics | null>(null)
   const unsupportedColumnsRef = useRef<Set<string>>(new Set())
   const unsupportedPackColumnsRef = useRef<Set<string>>(new Set())
-  const STORAGE_KEY = 'catalog_products_v1'
-  const PACK_STORAGE_KEY = 'catalog_packs_v1'
+  const aliasRelationDisabledRef = useRef(false)
+  const packItemsRelationDisabledRef = useRef(false)
+  const supabaseUrl = import.meta.env.VITE_SUPABASE_URL
+  const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY
 
   const parseMaybeNumber = (value: any): number | undefined => {
     if (typeof value === 'number' && Number.isFinite(value)) return value
@@ -178,15 +209,22 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
     (rows: any[]): Option[] => {
       const seen = new Map<string, Option>()
       rows.forEach((row) => {
-        const rawCategory = String(row?.category ?? row?.categorie ?? '').toLowerCase()
+        const rawCategory = String(row?.category ?? row?.type ?? '').toLowerCase()
         if (!rawCategory.includes('fourn')) return
-        const company = typeof row?.company === 'string' ? row.company.trim() : typeof row?.societe === 'string' ? row.societe.trim() : ''
-        const fullName =
-          typeof row?.full_name === 'string'
-            ? row.full_name.trim()
-            : typeof row?.nom === 'string'
-            ? row.nom.trim()
-            : ''
+        const company = typeof row?.company === 'string'
+          ? row.company.trim()
+          : typeof row?.company_name === 'string'
+          ? row.company_name.trim()
+          : typeof row?.societe === 'string'
+          ? row.societe.trim()
+          : ''
+        const fullName = typeof row?.full_name === 'string'
+          ? row.full_name.trim()
+          : typeof row?.display_name === 'string'
+          ? row.display_name.trim()
+          : typeof row?.nom === 'string'
+          ? row.nom.trim()
+          : ''
         const label = company || fullName
         if (!label) return
         const rawId = row?.id ?? row?.ID ?? row?.uuid ?? row?.email ?? row?.phone ?? row?.tel ?? null
@@ -201,23 +239,6 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
     },
     []
   )
-
-  const readLocalSupplierContacts = useCallback((): any[] => {
-    if (typeof window === 'undefined') return []
-    const keys = ['contacts_all', 'contacts_extra'] as const
-    const rows: any[] = []
-    keys.forEach((key) => {
-      try {
-        const raw = window.localStorage.getItem(key)
-        if (!raw) return
-        const parsed = JSON.parse(raw)
-        if (Array.isArray(parsed)) rows.push(...parsed)
-      } catch {
-        /* ignore malformed data */
-      }
-    })
-    return rows
-  }, [])
 
   const sanitizeAlerts = (input?: StockMap | Record<string, number> | null): Record<string, number> | null => {
     if (!input || typeof input !== 'object') return null
@@ -245,16 +266,15 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
     return result
   }
 
-  const mapStockRowToSnapshot = (row: any): ProductStock | undefined => {
-    if (!row) return undefined
-    const depots = parseDepotStock(row.depot_quantities ?? {})
-    const totalRaw = parseMaybeNumber(row.total_quantity)
-    const totalFromDepots = Object.values(depots).reduce((sum, qty) => sum + qty, 0)
-    const total = typeof totalRaw === 'number' ? totalRaw : totalFromDepots
-    return {
-      total: Number.isFinite(total) ? total : 0,
-      depots,
-    }
+  const mapStockRowToSnapshot = (row: any, existing?: ProductStock): ProductStock | undefined => {
+    if (!row) return existing
+    const quantityRaw = parseMaybeNumber(row.quantity_on_hand ?? row.total_quantity)
+    const quantity = typeof quantityRaw === 'number' ? quantityRaw : 0
+    const depotKey = (row.warehouse?.name ?? row.warehouse?.type ?? row.warehouse_id ?? 'Dépot').toString()
+    const snapshot: ProductStock = existing ?? { total: 0, depots: {} }
+    snapshot.total += quantity
+    snapshot.depots[depotKey] = (snapshot.depots[depotKey] ?? 0) + quantity
+    return snapshot
   }
 
   const sumAlertThresholds = (alerts?: StockMap): number => {
@@ -324,15 +344,42 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
       computedAlerts = fallbackAny.alerts as StockMap
     }
 
+    const aliasEntries: string[] = Array.isArray(row?.product_shopify_aliases)
+      ? row.product_shopify_aliases.map((alias: any) => alias?.alias ?? alias?.alias_text ?? '').filter(Boolean)
+      : Array.isArray(row?.product_aliases)
+      ? row.product_aliases.map((alias: any) => alias?.alias_text ?? '').filter(Boolean)
+      : []
+    const aliasesFromRow = normalizeAliasList(aliasEntries)
+    const fallbackAliases = Array.isArray((fallbackAny as any).shopifyAliases)
+      ? ((fallbackAny as any).shopifyAliases as string[])
+      : []
+    const shopifyAliases = aliasesFromRow.length ? aliasesFromRow : fallbackAliases
+
+    const categoryField = fromRow('category')
+    const supplierField = fromRow('supplier')
+    const categoryValue =
+      typeof categoryField === 'string'
+        ? categoryField
+        : typeof categoryField?.name === 'string'
+          ? categoryField.name
+          : (fromRow('category_name') as string | undefined)
+    const supplierValue =
+      typeof supplierField === 'string'
+        ? supplierField
+        : typeof supplierField?.display_name === 'string'
+          ? supplierField.display_name
+          : (fromRow('supplier_name') as string | undefined)
+
     return {
       id: String(fromRow('id') ?? fallbackAny.id ?? fallbackId ?? Date.now()),
       name: (fromRow('name') ?? fallbackAny.name ?? '') as string,
       shopify_name: (fromRow('shopify_name') ?? fallbackAny.shopify_name) as string | undefined,
+      shopifyAliases,
       barcode: (fromRow('barcode') ?? fallbackAny.barcode) as string | undefined,
-      category: (fromRow('category') ?? fallbackAny.category) as string | undefined,
-      supplier: (fromRow('supplier') ?? fallbackAny.supplier) as string | undefined,
-      price: parseMaybeNumber(fromRow('price')) ?? fallbackAny.price,
-      image: (fromRow('image') ?? fallbackAny.image) as string | undefined,
+      category: categoryValue ?? (fallbackAny.category as string | undefined),
+      supplier: supplierValue ?? (fallbackAny.supplier as string | undefined),
+      price: parseMaybeNumber(fromRow('price_ttc')) ?? fallbackAny.price,
+      image: (fromRow('image_url') ?? fallbackAny.image) as string | undefined,
       alerts: (computedAlerts ?? (fallbackAny as any).alerts) as StockMap | undefined,
       stock: (fallbackAny as any).stock as ProductStock | undefined,
     }
@@ -351,11 +398,11 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
 
     assign('shopify_name', normalizeOptionalString(payload.shopify_name))
     assign('barcode', normalizeOptionalString(payload.barcode))
+    assign('price_ttc', normalizeNumberField((payload as any).price))
+    assign('image_url', typeof payload.image === 'string' && payload.image.trim() ? payload.image : null)
     assign('category', normalizeOptionalString(payload.category))
-    assign('supplier', normalizeOptionalString(payload.supplier))
-    assign('price', normalizeNumberField((payload as any).price))
-    assign('image', typeof payload.image === 'string' && payload.image.trim() ? payload.image : null)
-    if ((payload as any).alerts !== undefined) assign('stock_alerts', sanitizeAlerts((payload as any).alerts) ?? null)
+    assign('supplier_name', normalizeOptionalString(payload.supplier))
+    assign('stock_alerts', payload.alerts && Object.keys(payload.alerts).length ? payload.alerts : null)
 
     return record
   }
@@ -369,6 +416,38 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
     return match ? match[1] : null
   }
 
+  const isRelationMissing = (error: any, relation: string): boolean => {
+    if (!error || !relation) return false
+    const haystack = [error.message, error.details, error.statusText, error.body]
+      .filter((part) => typeof part === 'string' && part.length > 0)
+      .join(' ')
+      .toLowerCase()
+    if (!haystack && typeof error.status === 'number' && error.status === 404) return true
+    if (error.code === '42P01') return true
+    const normalized = relation.toLowerCase().replace(/"/g, '')
+    if (!normalized.length) return false
+    if (haystack.includes('relationship between') && haystack.includes(normalized)) return true
+    return (
+      haystack.includes(`relation "${normalized}" does not exist`) ||
+      haystack.includes(`relation ${normalized} does not exist`) ||
+      haystack.includes(`table "${normalized}" does not exist`)
+    )
+  }
+
+  const isFunctionMissing = (error: any, functionName: string): boolean => {
+    if (!error || !functionName) return false
+    if (error.code === '42883') return true
+    const haystack = [error.message, error.details, error.hint, error.statusText, error.body]
+      .filter((part) => typeof part === 'string' && part.length > 0)
+      .join(' ')
+      .toLowerCase()
+    if (!haystack) return false
+    const normalized = functionName.toLowerCase().replace(/"/g, '')
+    return (
+      haystack.includes(`function ${normalized}`) && haystack.includes('does not exist')
+    )
+  }
+
   const markUnsupportedColumn = (column: string): boolean => {
     if (!column) return false
     const current = unsupportedColumnsRef.current
@@ -377,6 +456,116 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
     console.warn(`Colonne Supabase non disponible (${column}), tentative sans ce champ.`)
     return true
   }
+
+  const persistProductAliases = async (productId: string, aliases?: string[] | null) => {
+    if (!productId || aliasRelationDisabledRef.current) return
+    const normalized = normalizeAliasList(aliases)
+    try {
+      const { error: deleteError } = await supabase.from('product_aliases').delete().eq('product_id', productId)
+      if (deleteError) {
+        if (isRelationMissing(deleteError, 'product_aliases')) {
+          aliasRelationDisabledRef.current = true
+          return
+        }
+        throw deleteError
+      }
+      if (!normalized.length) return
+      const payload = normalized.map((alias_text) => ({ product_id: productId, alias_text }))
+      const { error: upsertError } = await supabase
+        .from('product_aliases')
+        .upsert(payload, { onConflict: 'product_id,alias_text' })
+      if (upsertError) {
+        if (isRelationMissing(upsertError, 'product_aliases')) {
+          aliasRelationDisabledRef.current = true
+          return
+        }
+        throw upsertError
+      }
+    } catch (error) {
+      console.warn('Impossible de synchroniser les alias Shopify (produit).', error)
+    }
+  }
+
+  const fetchProductAliases = useCallback(
+    async (productIds: string[]) => {
+      const ids = Array.from(
+        new Set(
+          productIds
+            .map((value) => (typeof value === 'string' ? value.trim() : ''))
+            .filter((value) => value.length > 0)
+        )
+      )
+      if (!ids.length) return new Map<string, string[]>()
+      try {
+        const { data, error } = await supabase
+          .from('product_aliases')
+          .select('product_id, alias_text')
+          .in('product_id', ids)
+        if (error) throw error
+        const bucket = new Map<string, string[]>()
+        ;(data ?? []).forEach((row: any) => {
+          const productId = typeof row?.product_id === 'string' ? row.product_id : null
+          const aliasText = typeof row?.alias_text === 'string' ? row.alias_text : null
+          if (!productId || !aliasText) return
+          const list = bucket.get(productId) ?? []
+          list.push(aliasText)
+          bucket.set(productId, list)
+        })
+        const normalized = new Map<string, string[]>()
+        bucket.forEach((aliases, productId) => {
+          const list = normalizeAliasList(aliases)
+          if (list.length) normalized.set(productId, list)
+        })
+        return normalized
+      } catch (err) {
+        if (!isRelationMissing(err, 'product_aliases')) {
+          console.warn('Impossible de charger les alias produits séparément.', err)
+        }
+        return new Map<string, string[]>()
+      }
+    },
+    [supabase]
+  )
+
+  const fetchPackItems = useCallback(
+    async (packIds: string[]) => {
+      const ids = Array.from(
+        new Set(
+          packIds
+            .map((value) => (typeof value === 'string' ? value.trim() : ''))
+            .filter((value) => value.length > 0)
+        )
+      )
+      if (!ids.length) return new Map<string, PackItem[]>()
+      try {
+        const { data, error } = await supabase
+          .from('pack_items')
+          .select('pack_id, product_id, quantity')
+          .in('pack_id', ids)
+        if (error) throw error
+        const bucket = new Map<string, any[]>()
+        ;(data ?? []).forEach((row: any) => {
+          const packId = typeof row?.pack_id === 'string' ? row.pack_id : null
+          if (!packId) return
+          const list = bucket.get(packId) ?? []
+          list.push({ productId: row?.product_id, quantity: row?.quantity })
+          bucket.set(packId, list)
+        })
+        const normalized = new Map<string, PackItem[]>()
+        bucket.forEach((rows, packId) => {
+          const sanitized = sanitizePackItems(rows)
+          if (sanitized.length) normalized.set(packId, sanitized)
+        })
+        return normalized
+      } catch (err) {
+        if (!isRelationMissing(err, 'pack_items')) {
+          console.warn('Impossible de charger les lignes de pack séparément.', err)
+        }
+        return new Map<string, PackItem[]>()
+      }
+    },
+    [supabase]
+  )
 
   const insertRemoteProduct = async (payload: ProductPayload) => {
     while (true) {
@@ -390,6 +579,9 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
         const missing = extractMissingColumn(error)
         if (missing && markUnsupportedColumn(missing)) continue
         throw error
+      }
+      if (data?.id) {
+        await persistProductAliases(String(data.id), payload.shopifyAliases)
       }
       return data
     }
@@ -409,6 +601,7 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
         if (missing && markUnsupportedColumn(missing)) continue
         throw error
       }
+      await persistProductAliases(id, payload.shopifyAliases)
       return data
     }
   }
@@ -440,15 +633,15 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
   const mapRowToPack = (row: any, fallback?: Partial<Pack>, fallbackId?: string): Pack => {
     const fromRow = (prop: string) => (row && row[prop] !== undefined ? row[prop] : undefined)
     const fallbackAny = fallback || {}
-    const rawItems = fromRow('items') ?? fromRow('products') ?? (row && row.items_json)
+    const rawItems = fromRow('items') ?? fromRow('products') ?? row?.pack_items ?? (row && row.items_json)
     const mergedItems = sanitizePackItems(rawItems, fallbackAny.items as PackItem[] | undefined)
 
     return {
       id: String(fromRow('id') ?? fallbackAny.id ?? fallbackId ?? Date.now()),
       name: (fromRow('name') ?? fallbackAny.name ?? '') as string,
       shopify_name: (fromRow('shopify_name') ?? fallbackAny.shopify_name) as string | undefined,
-      price: parseMaybeNumber(fromRow('price')) ?? fallbackAny.price,
-      image: (fromRow('image') ?? fallbackAny.image) as string | undefined,
+      price: parseMaybeNumber(fromRow('price_ttc')) ?? fallbackAny.price,
+      image: (fromRow('photo_url') ?? fallbackAny.image) as string | undefined,
       items: mergedItems,
     }
   }
@@ -464,11 +657,9 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
       record[column] = value
     }
 
-    assign('price', normalizeNumberField((payload as any).price))
+    assign('price_ttc', normalizeNumberField((payload as any).price))
     assign('shopify_name', normalizeOptionalString((payload as any).shopify_name))
-    assign('image', typeof payload.image === 'string' && payload.image.trim() ? payload.image : null)
-    const sanitizedItems = sanitizePackItems(payload.items ?? [])
-    assign('items', sanitizedItems.length ? sanitizedItems : null)
+    assign('photo_url', typeof payload.image === 'string' && payload.image.trim() ? payload.image : null)
 
     return record
   }
@@ -483,6 +674,7 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
   }
 
   const insertRemotePack = async (payload: PackPayload) => {
+    const items = sanitizePackItems(payload.items ?? [])
     while (true) {
       const row = buildPackRecord(payload)
       const { data, error } = await supabase
@@ -495,23 +687,59 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
         if (missing && markUnsupportedPackColumn(missing)) continue
         throw error
       }
+      if (data?.id && !packItemsRelationDisabledRef.current) {
+        try {
+          const deleteResult = await supabase.from('pack_items').delete().eq('pack_id', data.id)
+          if (deleteResult.error) throw deleteResult.error
+          if (items.length) {
+            const insertResult = await supabase
+              .from('pack_items')
+              .insert(items.map((item) => ({ pack_id: data.id, product_id: item.productId, quantity: item.quantity })))
+            if (insertResult.error) throw insertResult.error
+          }
+        } catch (err) {
+          if (isRelationMissing(err, 'pack_items')) {
+            packItemsRelationDisabledRef.current = true
+          } else {
+            throw err
+          }
+        }
+      }
       return data
     }
   }
 
   const updateRemotePack = async (id: string, payload: PackPayload) => {
+    const items = sanitizePackItems(payload.items ?? [])
     while (true) {
       const row = buildPackRecord(payload, { id })
       const { data, error } = await supabase
         .from('packs')
-        .update(row)
-        .eq('id', id)
+        .upsert(row, { onConflict: 'id' })
         .select()
         .maybeSingle()
       if (error) {
         const missing = extractMissingColumn(error)
         if (missing && markUnsupportedPackColumn(missing)) continue
         throw error
+      }
+      if (!packItemsRelationDisabledRef.current) {
+        try {
+          const deleteResult = await supabase.from('pack_items').delete().eq('pack_id', id)
+          if (deleteResult.error) throw deleteResult.error
+          if (items.length) {
+            const insertResult = await supabase
+              .from('pack_items')
+              .insert(items.map((item) => ({ pack_id: id, product_id: item.productId, quantity: item.quantity })))
+            if (insertResult.error) throw insertResult.error
+          }
+        } catch (err) {
+          if (isRelationMissing(err, 'pack_items')) {
+            packItemsRelationDisabledRef.current = true
+          } else {
+            throw err
+          }
+        }
       }
       return data
     }
@@ -523,66 +751,6 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
     if (!err) return false
     const msg = [err.message, err.details].filter(Boolean).join(' ')
     return /row level security/i.test(msg) || err.code === 'PGRST301' || err.code === '42501'
-  }
-
-  // Local persistence (fallback when Supabase is unavailable)
-  const isPackLike = (candidate: any): boolean => {
-    if (!candidate || typeof candidate !== 'object') return false
-    if (candidate.isPack) return true
-    if (Array.isArray(candidate.packItems)) return true
-    if (Array.isArray(candidate.items)) return true
-    return false
-  }
-
-  const sanitizeProductList = (list: unknown[]): Product[] => {
-    if (!Array.isArray(list)) return []
-    const cleaned: Product[] = []
-    for (const entry of list) {
-      if (!entry || typeof entry !== 'object') continue
-      if (isPackLike(entry)) continue
-      cleaned.push(entry as Product)
-    }
-    return cleaned
-  }
-
-  const loadLocal = (): Product[] => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY)
-      if (!raw) return []
-      const arr = JSON.parse(raw)
-      return sanitizeProductList(arr)
-    } catch {
-      return []
-    }
-  }
-  const saveLocal = (list: Product[]) => {
-    try {
-      const cleaned = sanitizeProductList(list)
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned))
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('catalog-products:updated', { detail: { products: cleaned } }))
-      }
-    } catch {}
-  }
-
-  const loadLocalPacks = (): Pack[] => {
-    try {
-      const raw = localStorage.getItem(PACK_STORAGE_KEY)
-      if (!raw) return []
-      const arr = JSON.parse(raw)
-      return Array.isArray(arr) ? (arr as Pack[]) : []
-    } catch {
-      return []
-    }
-  }
-
-  const saveLocalPacks = (list: Pack[]) => {
-    try {
-      localStorage.setItem(PACK_STORAGE_KEY, JSON.stringify(list))
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('catalog-packs:updated', { detail: { packs: list } }))
-      }
-    } catch {}
   }
 
   const requestProductDelete = useCallback(
@@ -613,32 +781,77 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
       } catch (err) {
         console.warn('Suppression Supabase échouée, suppression locale.', err)
       }
-      setProducts((prev) => {
-        const next = prev.filter((p) => p.id !== product.id)
-        saveLocal(next)
-        return next
-      })
+      setProducts((prev) => prev.filter((p) => p.id !== product.id))
       setEditing((prev) => (prev && prev.id === product.id ? null : prev))
     },
-    [setProducts, saveLocal, setEditing]
+    [setProducts, setEditing]
+  )
+
+  const detachPackFromSales = useCallback(
+    async (packId: string) => {
+      const tryRpcDetach = async (): Promise<boolean> => {
+        try {
+          const { error } = await supabase.rpc('detach_pack_from_sales', { p_pack_id: packId })
+          if (error) throw error
+          return true
+        } catch (err) {
+          if (isFunctionMissing(err, 'detach_pack_from_sales')) return false
+          console.warn('RPC Supabase detach_pack_from_sales échoué.', err)
+          return false
+        }
+      }
+
+      return tryRpcDetach()
+    },
+    [supabase]
+  )
+
+  const deletePackViaRpc = useCallback(
+    async (packId: string) => {
+      try {
+        const { data, error } = await supabase.rpc('delete_pack_with_cleanup', { p_pack_id: packId })
+        if (error) throw error
+        return { ok: Boolean(data), missing: false as const, error: undefined as unknown }
+      } catch (err) {
+        if (isFunctionMissing(err, 'delete_pack_with_cleanup')) {
+          return { ok: false, missing: true as const, error: undefined as unknown }
+        }
+        console.warn('RPC delete_pack_with_cleanup échouée.', err)
+        return { ok: false, missing: false as const, error: err }
+      }
+    },
+    [supabase]
   )
 
   const deletePack = useCallback(
     async (pack: Pack) => {
+      let remoteRemoved = false
       try {
-        const { error } = await supabase.from('packs').delete().eq('id', pack.id)
-        if (error) throw error
+        const rpcResult = await deletePackViaRpc(pack.id)
+        if (rpcResult.ok) {
+          remoteRemoved = true
+        } else {
+          if (!rpcResult.missing && rpcResult.error) {
+            console.warn('Suppression RPC du pack échouée, fallback client.', rpcResult.error)
+          }
+          const detached = await detachPackFromSales(pack.id)
+          if (!detached) {
+            console.warn('Impossible de détacher le pack des ventes avant suppression. La suppression peut échouer.')
+          }
+          const { error } = await supabase.from('packs').delete().eq('id', pack.id).select()
+          if (error) throw error
+          remoteRemoved = true
+        }
       } catch (err) {
-        console.warn('Suppression Supabase du pack échouée, suppression locale.', err)
+        console.warn('Suppression Supabase du pack échouée.', err)
       }
-      setPacks((prev) => {
-        const next = prev.filter((pk) => pk.id !== pack.id)
-        saveLocalPacks(next)
-        return next
-      })
+
+      setPacks((prev) => prev.filter((pk) => pk.id !== pack.id))
       setEditingPack((prev) => (prev && prev.id === pack.id ? null : prev))
+
+      void remoteRemoved
     },
-    [setPacks, saveLocalPacks, setEditingPack]
+    [supabase, detachPackFromSales, deletePackViaRpc]
   )
 
   const confirmProductDeletion = useCallback(async () => {
@@ -672,22 +885,20 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
   }, [openSignal])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || authLoading) return
     let cancelled = false
 
     const load = async () => {
-      const locals = readLocalSupplierContacts()
       try {
         const { data, error } = await supabase
           .from('contacts')
-          .select('id, full_name, nom, company, societe, category, categorie')
-          .order('full_name', { ascending: true })
+          .select('id, display_name, company_name, type, email, phone, city, note')
+          .order('display_name', { ascending: true })
         if (error) throw error
-        const combinedRows = [...(data ?? []), ...locals]
-        if (!cancelled) setSupplierContacts(mapSupplierContacts(combinedRows))
+        if (!cancelled) setSupplierContacts(mapSupplierContacts(data ?? []))
       } catch (err) {
         console.warn('Impossible de charger les fournisseurs depuis Supabase.', err)
-        if (!cancelled) setSupplierContacts(mapSupplierContacts(locals))
+        if (!cancelled) setSupplierContacts([])
       }
     }
 
@@ -696,29 +907,63 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
     return () => {
       cancelled = true
     }
-  }, [open, mapSupplierContacts, readLocalSupplierContacts])
+  }, [authLoading, open, mapSupplierContacts])
 
   useEffect(() => {
     // charger depuis Supabase quand la fenêtre s'ouvre
-    if (!open) return
+    if (!open || authLoading) return
     setLoading(true)
     ;(async () => {
       try {
-        const [productResponse, stockResponse] = await Promise.all([
-          supabase
+        const productsPromise = (async () => {
+          const baseColumns = 'id,name,shopify_name,barcode,price_ttc,image_url,category,supplier_name,stock_alerts'
+          let includeAliases = !aliasRelationDisabledRef.current
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const columns = includeAliases
+              ? `${baseColumns}, product_aliases(alias_text)`
+              : baseColumns
+            const response = await supabase
+              .from('products')
+              .select(columns)
+              .order('created_at', { ascending: false })
+              .limit(100)
+            if (
+              response.error &&
+              includeAliases &&
+              (isRelationMissing(response.error, 'product_aliases') ||
+                isRelationMissing(response.error, 'product_shopify_aliases'))
+            ) {
+              aliasRelationDisabledRef.current = true
+              includeAliases = false
+              continue
+            }
+            return response
+          }
+          return supabase
             .from('products')
-            .select('*')
+            .select(baseColumns)
             .order('created_at', { ascending: false })
-            .limit(100),
-          supabase
-            .from('inventory_stock')
-            .select('product_id, depot_quantities, total_quantity')
-            .order('product_id')
-            .limit(200),
-        ])
+            .limit(100)
+        })()
+
+        const stockPromise = supabase
+          .from('stock_levels')
+          .select('product_id, warehouse_id, quantity_on_hand, warehouse:warehouses(name,type)')
+          .limit(1000)
+
+        const [productResponse, stockResponse] = await Promise.all([productsPromise, stockPromise])
 
         const { data: productRows, error: productError } = productResponse
         if (productError) throw productError
+
+        let aliasFallback: Map<string, string[]> | null = null
+        if (aliasRelationDisabledRef.current && Array.isArray(productRows) && productRows.length > 0) {
+          aliasFallback = await fetchProductAliases(
+            productRows
+              .map((row: any) => (typeof row?.id === 'string' ? row.id : null))
+              .filter((value): value is string => typeof value === 'string' && value.length > 0)
+          )
+        }
 
         if (stockResponse?.error) {
           console.warn('[Catalogue] Échec du chargement du stock depuis Supabase.', stockResponse.error)
@@ -730,13 +975,19 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
           stockResponse.data.forEach((row: any) => {
             const productId = row?.product_id ? String(row.product_id) : null
             if (!productId) return
-            const snapshot = mapStockRowToSnapshot(row)
+            const previous = stockByProduct.get(productId)
+            const snapshot = mapStockRowToSnapshot(row, previous)
             if (snapshot) stockByProduct.set(productId, snapshot)
           })
         }
 
         const mapped: Product[] = (productRows ?? []).map((r: any) => {
-          const product = mapRowToProduct(r)
+          const fallback: Partial<Product> = {}
+          if (aliasFallback?.size) {
+            const aliases = aliasFallback.get(String(r?.id))
+            if (aliases?.length) fallback.shopifyAliases = aliases
+          }
+          const product = mapRowToProduct(r, fallback)
           const snapshot = stockByProduct.get(String(product.id))
           if (snapshot) {
             product.stock = snapshot
@@ -746,110 +997,82 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
           return product
         })
 
-        // Merge with any locally saved products:
-        // - prefer Supabase values when defined
-        // - but fill any missing/undefined fields from local copy (so offline edits persist)
-        const local = loadLocal()
-        const byId = new Map<string, Product>()
-        mapped.forEach((p) => byId.set(String(p.id), p))
-        for (const lp of local) {
-          const id = String(lp.id)
-          const sp = byId.get(id)
-          if (!sp) {
-            // Keep offline drafts (non-UUID ids) but drop stale remote copies removed from Supabase
-            if (!isUuid(id)) {
-              const fallbackStock = stockByProduct.get(id)
-              byId.set(id, fallbackStock ? { ...lp, stock: fallbackStock } : lp)
-            }
-          } else {
-            const merged: Product = {
-              ...lp,
-              ...sp,
-              // field-wise fill: if Supabase is null/undefined/empty, take local
-              name: (sp.name ?? '').toString().trim() ? sp.name : lp.name,
-              barcode: sp.barcode ?? lp.barcode,
-              category: sp.category ?? lp.category,
-              supplier: sp.supplier ?? lp.supplier,
-              price: sp.price ?? lp.price,
-              image: sp.image ?? lp.image,
-              alerts: sp.alerts ?? (lp as any).alerts,
-              stock: stockByProduct.get(id) ?? sp.stock ?? lp.stock ?? (stockAvailable ? { total: 0, depots: {} } : undefined),
-            }
-            byId.set(id, merged)
-          }
-        }
-        const merged = Array.from(byId.values())
-        setProducts(merged)
-        saveLocal(merged)
+        setProducts(mapped)
       } catch (err) {
-        console.warn('Chargement Supabase échoué, fallback local.', err)
-        const local = loadLocal()
-        setProducts(local)
+        console.error('Chargement Supabase échoué.', err)
       } finally {
         setLoading(false)
       }
     })()
-  }, [open])
+  }, [authLoading, open, session?.user?.id])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || authLoading) return
     ;(async () => {
       try {
-        const { data, error } = await supabase
-          .from('packs')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(100)
-        if (error) throw error
-        const mapped: Pack[] = (data ?? []).map((r: any) => mapRowToPack(r))
-        const local = loadLocalPacks()
-        const byId = new Map<string, Pack>()
-        mapped.forEach((p) => byId.set(String(p.id), p))
-        for (const lp of local) {
-          const id = String(lp.id)
-          const sp = byId.get(id)
-          if (!sp) {
-            // Preserve locally created drafts while removing remote entries that were deleted upstream
-            if (!isUuid(id)) {
-              byId.set(id, {
-                ...lp,
-                items: Array.isArray(lp.items) ? lp.items : [],
-                shopify_name: lp.shopify_name,
-              })
+        const packResponse = await (async () => {
+          const baseColumns = 'id, name, shopify_name, price_ttc, photo_url'
+          let includeItems = !packItemsRelationDisabledRef.current
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const columns = includeItems
+              ? `${baseColumns}, pack_items(product_id, quantity)`
+              : baseColumns
+            const response = await supabase
+              .from('packs')
+              .select(columns)
+              .order('created_at', { ascending: false })
+              .limit(100)
+            if (response.error && includeItems && isRelationMissing(response.error, 'pack_items')) {
+              packItemsRelationDisabledRef.current = true
+              includeItems = false
+              continue
             }
-          } else {
-            const merged: Pack = {
-              ...lp,
-              ...sp,
-              name: (sp.name ?? '').toString().trim() ? sp.name : lp.name,
-              shopify_name: (sp.shopify_name ?? '').toString().trim() ? sp.shopify_name : lp.shopify_name,
-              price: sp.price ?? lp.price,
-              image: sp.image ?? lp.image,
-              items: (sp.items && sp.items.length ? sp.items : lp.items) ?? [],
-            }
-            byId.set(id, merged)
+            return response
           }
+          return supabase
+            .from('packs')
+            .select(baseColumns)
+            .order('created_at', { ascending: false })
+            .limit(100)
+        })()
+
+        const { data, error } = packResponse
+        if (error) throw error
+
+        let packItemsFallback: Map<string, PackItem[]> | null = null
+        if (packItemsRelationDisabledRef.current && Array.isArray(data) && data.length > 0) {
+          packItemsFallback = await fetchPackItems(
+            data
+              .map((row: any) => (typeof row?.id === 'string' ? row.id : null))
+              .filter((value): value is string => typeof value === 'string' && value.length > 0)
+          )
         }
-        const merged = Array.from(byId.values()).map(pk => ({
-          ...pk,
-          items: Array.isArray(pk.items) ? pk.items : [],
-          shopify_name: pk.shopify_name
-        }))
-        setPacks(merged)
-        saveLocalPacks(merged)
-      } catch (err) {
-        console.warn('Chargement Supabase des packs échoué, fallback local.', err)
-        const local = loadLocalPacks()
+
+        const mapped: Pack[] = (data ?? []).map((entry: any) => {
+          let fallback: Partial<Pack> | undefined
+          if (packItemsFallback?.size) {
+            const fallbackItems = packItemsFallback.get(String(entry?.id))
+            if (fallbackItems?.length) fallback = { items: fallbackItems }
+          }
+          return mapRowToPack({ ...entry, items: entry.pack_items }, fallback)
+        })
         setPacks(
-          local.map(pk => ({
+          mapped.map((pk) => ({
             ...pk,
             items: Array.isArray(pk.items) ? pk.items : [],
-            shopify_name: pk.shopify_name
+            shopify_name: pk.shopify_name,
           }))
         )
+      } catch (err) {
+        console.error('Chargement Supabase des packs échoué.', err)
       }
     })()
-  }, [open])
+  }, [authLoading, open, session?.user?.id, supabase])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    window.dispatchEvent(new CustomEvent('catalog-products:updated'))
+  }, [products])
 
   const filteredProducts = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -860,10 +1083,14 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
       if (filters.suppliers.length && !filters.suppliers.includes(supplier)) return false
       if (!q) return true
       const shopifyName = (p.shopify_name ?? '').toLowerCase()
+      const aliasMatch = Array.isArray(p.shopifyAliases)
+        ? p.shopifyAliases.some((alias) => alias.toLowerCase().includes(q))
+        : false
       return (
         p.name.toLowerCase().includes(q) ||
         (p.barcode || '').toLowerCase().includes(q) ||
-        (shopifyName ? shopifyName.includes(q) : false)
+        (shopifyName ? shopifyName.includes(q) : false) ||
+        aliasMatch
       )
     })
   }, [products, query, filters])
@@ -1217,24 +1444,11 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                       const fallback: Partial<Product> = { ...payload, stock: { total: 0, depots: {} } }
                       const p = mapRowToProduct(data, fallback)
                       if (!p.stock) p.stock = { total: 0, depots: {} }
-                      setProducts((prev) => {
-                        const next = [p, ...prev]
-                        saveLocal(next)
-                        return next
-                      })
-                      return
+                      setProducts((prev) => [p, ...prev])
                     }
                   } catch (err) {
-                    console.warn('Insertion Supabase échouée, ajout local.', err)
+                    console.error('Insertion Supabase échouée.', err)
                   }
-                  setProducts((prev) => {
-                    const next = [
-                      { id: String(Date.now()), ...payload, stock: { total: 0, depots: {} } } as Product,
-                      ...prev,
-                    ]
-                    saveLocal(next)
-                    return next
-                  })
                 }}
               />
             ) : (
@@ -1245,21 +1459,11 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                     const data = await insertRemotePack(payload)
                     if (data) {
                       const pack = mapRowToPack(data, { ...payload })
-                      setPacks((prev) => {
-                        const next = [pack, ...prev]
-                        saveLocalPacks(next)
-                        return next
-                      })
-                      return
+                      setPacks((prev) => [pack, ...prev])
                     }
                   } catch (err) {
-                    console.warn('Insertion Supabase des packs échouée, ajout local.', err)
+                    console.error('Insertion Supabase des packs échouée.', err)
                   }
-                  setPacks((prev) => {
-                    const next = [{ id: String(Date.now()), ...payload, items: payload.items ?? [] } as Pack, ...prev]
-                    saveLocalPacks(next)
-                    return next
-                  })
                 }}
               />
             )}
@@ -1528,6 +1732,23 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                     const pack = isPackEntry ? (entry as Pack) : null
                     const name = (isPackEntry ? pack?.name : product?.name) || '—'
                     const shopifyName = !isPackEntry ? (product?.shopify_name || '').trim() : ''
+                    const rawAliasList = !isPackEntry ? product?.shopifyAliases ?? [] : []
+                    const aliasTokens: string[] = []
+                    if (shopifyName) aliasTokens.push(shopifyName)
+                    if (Array.isArray(rawAliasList)) {
+                      rawAliasList.forEach((alias) => {
+                        const trimmed = (alias || '').trim()
+                        if (!trimmed) return
+                        const normalized = trimmed.toLowerCase()
+                        if (aliasTokens.some((token) => token.toLowerCase() === normalized)) return
+                        aliasTokens.push(trimmed)
+                      })
+                    }
+                    const aliasPreview =
+                      aliasTokens.length > 0
+                        ? `${aliasTokens.slice(0, 2).join(' · ')}${aliasTokens.length > 2 ? ` (+${aliasTokens.length - 2})` : ''}`
+                        : ''
+                    const aliasTooltip = aliasTokens.length ? aliasTokens.join(', ') : ''
                     const image = isPackEntry ? pack?.image : product?.image
                     const price = isPackEntry ? pack?.price : product?.price
                     const priceClass = price != null ? 'text-[#0f4f92b3]' : 'text-slate-400'
@@ -1619,6 +1840,14 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                               >
                                 {name}
                               </div>
+                              {!isPackEntry && aliasPreview ? (
+                                <div
+                                  className="mt-[1px] text-center text-[7px] text-slate-500 leading-[1.15] truncate px-1"
+                                  title={aliasTooltip ? `Alias Shopify : ${aliasTooltip}` : undefined}
+                                >
+                                  {aliasPreview}
+                                </div>
+                              ) : null}
                               <div className="flex items-center justify-center gap-[2px] -mt-[2px]">
                                 <button
                                   type="button"
@@ -1732,11 +1961,7 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                 if (!updated.stock && editing?.stock) {
                   updated.stock = editing.stock
                 }
-                setProducts((prev) => {
-                  const next = prev.map(p => p.id === editingId ? updated : p)
-                  saveLocal(next)
-                  return next
-                })
+                setProducts((prev) => prev.map((p) => (p.id === editingId ? updated : p)))
                 setEditing(null)
                 return
               }
@@ -1746,11 +1971,7 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
               const fallbackInserted: Partial<Product> = { ...payload, id: editingId, stock: editing?.stock ?? { total: 0, depots: {} } }
               const updatedFromInsert = mapRowToProduct(inserted, fallbackInserted, editingId)
               if (!updatedFromInsert.stock) updatedFromInsert.stock = editing?.stock ?? { total: 0, depots: {} }
-              setProducts((prev) => {
-                const next = prev.map(p => p.id === editingId ? updatedFromInsert : p)
-                saveLocal(next)
-                return next
-              })
+              setProducts((prev) => prev.map((p) => (p.id === editingId ? updatedFromInsert : p)))
               setEditing(null)
               return
             } catch (err) {
@@ -1760,18 +1981,6 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                 console.warn('Mise à jour Supabase échouée (aucune modification distante).', err)
               }
             }
-            setProducts((prev) => {
-              const next = prev.map((p) => {
-                if (p.id !== editingId) return p
-                return {
-                  ...p,
-                  ...payload,
-                  id: editingId,
-                }
-              })
-              saveLocal(next)
-              return next
-            })
             setEditing(null)
           }}
         />
@@ -1791,11 +2000,7 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                 const data = await updateRemotePack(editingId, payload)
                 if (!data) throw new Error('SUPABASE_NO_DATA_PACK')
                 const updated = mapRowToPack(data, { ...payload, id: editingId }, editingId)
-                setPacks((prev) => {
-                  const next = prev.map((pk) => (pk.id === editingId ? updated : pk))
-                  saveLocalPacks(next)
-                  return next
-                })
+                setPacks((prev) => prev.map((pk) => (pk.id === editingId ? updated : pk)))
                 setEditingPack(null)
                 return
               }
@@ -1803,11 +2008,7 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
               const inserted = await insertRemotePack(payload)
               if (!inserted) throw new Error('SUPABASE_INSERT_FAILED_PACK')
               const updatedFromInsert = mapRowToPack(inserted, { ...payload }, editingId)
-              setPacks((prev) => {
-                const next = prev.map((pk) => (pk.id === editingId ? updatedFromInsert : pk))
-                saveLocalPacks(next)
-                return next
-              })
+              setPacks((prev) => prev.map((pk) => (pk.id === editingId ? updatedFromInsert : pk)))
               setEditingPack(null)
               return
             } catch (err) {
@@ -1817,13 +2018,6 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
                 console.warn('Mise à jour Supabase des packs échouée (aucune modification distante).', err)
               }
             }
-            setPacks((prev) => {
-              const next = prev.map((pk) =>
-                pk.id === editingId ? ({ id: editingId, ...payload, items: payload.items ?? [] } as Pack) : pk
-              )
-              saveLocalPacks(next)
-              return next
-            })
             setEditingPack(null)
           }}
         />
@@ -1890,7 +2084,13 @@ export function CatalogWindow({ open, openSignal = 0, onClose }: Props) {
 
 
 
-function NewProductButton({ onCreate, supplierOptions }: { onCreate: (payload: ProductPayload) => void; supplierOptions: Option[] }) {
+function NewProductButton({
+  onCreate,
+  supplierOptions,
+}: {
+  onCreate: (payload: ProductPayload) => Promise<void> | void
+  supplierOptions: Option[]
+}) {
   const [open, setOpen] = useState(false)
   return (
     <>
@@ -1908,8 +2108,8 @@ function NewProductButton({ onCreate, supplierOptions }: { onCreate: (payload: P
         <ProductFormWindow
           title="Nouveau produit"
           onCancel={() => setOpen(false)}
-          onSubmit={(payload) => {
-            onCreate(payload)
+          onSubmit={async (payload) => {
+            await onCreate(payload)
             setOpen(false)
           }}
           supplierOptions={supplierOptions}
@@ -1919,7 +2119,13 @@ function NewProductButton({ onCreate, supplierOptions }: { onCreate: (payload: P
   )
 }
 
-function NewPackButton({ onCreate, products }: { onCreate: (payload: PackPayload) => void; products: Product[] }) {
+function NewPackButton({
+  onCreate,
+  products,
+}: {
+  onCreate: (payload: PackPayload) => Promise<void> | void
+  products: Product[]
+}) {
   const [open, setOpen] = useState(false)
   return (
     <>
@@ -1938,7 +2144,10 @@ function NewPackButton({ onCreate, products }: { onCreate: (payload: PackPayload
           title="Nouveau pack"
           products={products}
           onCancel={() => setOpen(false)}
-          onSubmit={(payload) => { onCreate(payload); setOpen(false) }}
+          onSubmit={async (payload) => {
+            await onCreate(payload)
+            setOpen(false)
+          }}
         />
       )}
     </>
@@ -1984,7 +2193,30 @@ function PackFormWindow({ title, products, onCancel, onSubmit, initial, onDelete
   const labelBase = 'block text-[12px] font-medium text-slate-700 mb-1 pl-2'
   const sectionTitle = 'text-[13px] font-semibold text-slate-700 mb-3'
 
-  const productOptions = useMemo(() => products.map((product) => ({ value: String(product.id), label: product.name || 'Sans nom' })), [products])
+  const productOptions = useMemo(
+    () =>
+      products.map((product) => {
+        const baseLabel = product.name || 'Sans nom'
+        const tokens: string[] = []
+        const pushToken = (value?: string | null) => {
+          if (!value) return
+          const trimmed = value.trim()
+          if (!trimmed) return
+          const normalized = trimmed.toLowerCase()
+          if (tokens.some((token) => token.toLowerCase() === normalized)) return
+          tokens.push(trimmed)
+        }
+        pushToken(product.shopify_name)
+        if (Array.isArray(product.shopifyAliases)) {
+          product.shopifyAliases.forEach((alias) => pushToken(alias))
+        }
+        const suffix = tokens.length
+          ? ` · Shopify: ${tokens.slice(0, 2).join(' · ')}${tokens.length > 2 ? ` (+${tokens.length - 2})` : ''}`
+          : ''
+        return { value: String(product.id), label: `${baseLabel}${suffix}` }
+      }),
+    [products]
+  )
 
   const productPriceMap = useMemo(() => {
     const entries = new Map<string, number>()
@@ -2092,7 +2324,7 @@ function PackFormWindow({ title, products, onCancel, onSubmit, initial, onDelete
   return createPortal(
     <>
       <div className="fixed inset-0 z-[999] bg-transparent supports-[backdrop-filter]:bg-transparent backdrop-blur-[6px] backdrop-saturate-125 backdrop-contrast-90 backdrop-brightness-105" onClick={onCancel} />
-      <MacWindow title={title} width={520} height={470} zIndex={1000} onClose={onCancel} centered draggable={false} showTitlebar={true} showMinimize={false} showMaximize={false} compactTitlebar={true}>
+      <MacWindow title={title} width={520} height={620} zIndex={1000} onClose={onCancel} centered draggable={false} showTitlebar={true} showMinimize={false} showMaximize={false} compactTitlebar={true}>
         <form onSubmit={submit} className="h-full text-slate-800 flex flex-col">
           <div className="flex-1 overflow-y-auto px-4 pt-3 pb-3 space-y-1.5">
             <section className="mx-auto max-w-[480px] rounded-xl border border-white/30 bg-white/40 p-3.5 pb-2">
@@ -2124,7 +2356,7 @@ function PackFormWindow({ title, products, onCancel, onSubmit, initial, onDelete
                     }}
                     className="sr-only"
                   />
-                  <label htmlFor={imageInputId} className="mt-auto inline-grid place-items-center w-8 h-8 rounded-full bg-slate-800/85 text-white shadow hover:bg-slate-900/85 cursor-pointer mx-auto">
+                  <label htmlFor={imageInputId} className="mt-2 inline-grid place-items-center w-8 h-8 rounded-full bg-slate-800/85 text-white shadow hover:bg-slate-900/85 cursor-pointer mx-auto">
                     <svg viewBox="0 0 20 20" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M4 13v3h12v-3M10 3v10M6 7l4-4 4 4" />
                     </svg>
@@ -2272,6 +2504,7 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
   const [form, setForm] = useState<ProductPayload>({
     name: '',
     shopify_name: '',
+    shopifyAliases: [],
     barcode: '',
     category: 'Soins visage',
     supplier: '',
@@ -2287,6 +2520,7 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
       setForm({
         name: initial.name ?? '',
         shopify_name: initial.shopify_name ?? '',
+        shopifyAliases: normalizeAliasList(initial.shopifyAliases ?? (initial as any)?.product_shopify_aliases ?? []),
         barcode: initial.barcode ?? '',
         category: initial.category ?? 'Soins visage',
         supplier: initial.supplier ?? '',
@@ -2307,6 +2541,7 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
       setForm({
         name: '',
         shopify_name: '',
+        shopifyAliases: [],
         barcode: '',
         category: 'Soins visage',
         supplier: '',
@@ -2353,6 +2588,10 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
       setSelectedSupplierId(match.value)
     }
   }, [form.supplier, supplierOptions, selectedSupplierId])
+  const [aliasDraft, setAliasDraft] = useState('')
+  useEffect(() => {
+    setAliasDraft('')
+  }, [initial])
   const [errors, setErrors] = useState<{ name?: string; supplier?: string }>({})
   const [cropper, setCropper] = useState<CropState | null>(null)
   const imageInputId = useId()
@@ -2401,6 +2640,43 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
     [supplierOptions]
   )
 
+  const aliasList = Array.isArray(form.shopifyAliases) ? form.shopifyAliases : []
+
+  const appendAliases = useCallback((values: string[]) => {
+    if (!values.length) return
+    setForm((prev) => {
+      const current = Array.isArray(prev.shopifyAliases) ? prev.shopifyAliases : []
+      const next = normalizeAliasList([...current, ...values])
+      if (next.length === current.length && current.every((alias, index) => alias === next[index])) {
+        return prev
+      }
+      return { ...prev, shopifyAliases: next }
+    })
+  }, [])
+
+  const addAliasFromDraft = useCallback(() => {
+    const draft = aliasDraft.trim()
+    if (!draft) return
+    const entries = draft
+      .split(/[,;\n]/)
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+    if (!entries.length) return
+    appendAliases(entries)
+    setAliasDraft('')
+  }, [aliasDraft, appendAliases])
+
+  const removeAlias = useCallback((aliasToRemove: string) => {
+    const target = aliasToRemove.trim().toLowerCase()
+    if (!target) return
+    setForm((prev) => {
+      const current = Array.isArray(prev.shopifyAliases) ? prev.shopifyAliases : []
+      const next = current.filter((alias) => alias.trim().toLowerCase() !== target)
+      if (next.length === current.length) return prev
+      return { ...prev, shopifyAliases: next }
+    })
+  }, [])
+
   function validate() {
     const e: typeof errors = {}
     if (!form.name.trim()) e.name = 'Nom requis'
@@ -2416,16 +2692,17 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
       ...form,
       name: form.name.trim(),
       shopify_name: form.shopify_name ? form.shopify_name.trim() : '',
+      shopifyAliases: normalizeAliasList(form.shopifyAliases),
     })
   }
 
   return createPortal(
     <>
       <div className="fixed inset-0 z-[999] bg-transparent supports-[backdrop-filter]:bg-transparent backdrop-blur-[6px] backdrop-saturate-125 backdrop-contrast-90 backdrop-brightness-105" onClick={onCancel} />
-      <MacWindow title={title} width={650} height={580} zIndex={1000} onClose={onCancel} centered draggable={false} showTitlebar={true} showMinimize={false} showMaximize={false} compactTitlebar={true}>
+      <MacWindow title={title} width={650} height={600} zIndex={1000} onClose={onCancel} centered draggable={false} showTitlebar={true} showMinimize={false} showMaximize={false} compactTitlebar={true}>
         <form onSubmit={submit} className="h-full text-slate-800 flex flex-col">
           {/* Scrollable content area */}
-          <div className="flex-1 overflow-y-auto px-5 pt-4 pb-4 space-y-5">
+          <div className="flex-1 overflow-y-auto px-5 pt-3 pb-3 space-y-4">
             {/* Section: Informations générales */}
             <section className="rounded-xl border border-white/30 bg-white/40 p-4">
               <h3 className={sectionTitle}>Informations générales</h3>
@@ -2458,7 +2735,7 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
                     }}
                     className="sr-only"
                   />
-                  <label htmlFor={imageInputId} className="mt-auto inline-grid place-items-center w-8 h-8 rounded-full bg-slate-800/85 text-white shadow hover:bg-slate-900/85 cursor-pointer mx-auto">
+                  <label htmlFor={imageInputId} className="mt-2 inline-grid place-items-center w-8 h-8 rounded-full bg-slate-800/85 text-white shadow hover:bg-slate-900/85 cursor-pointer mx-auto">
                     <svg viewBox="0 0 20 20" className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M4 13v3h12v-3M10 3v10M6 7l4-4 4 4" />
                     </svg>
@@ -2487,6 +2764,60 @@ function ProductFormWindow({ title, onCancel, onSubmit, initial, onDelete, suppl
                       className={inputBase}
                       placeholder="Nom tel qu'il apparaît sur Shopify"
                     />
+                  </div>
+                  <div className="col-span-2">
+                    <label className={labelBase}>Alias Shopify supplémentaires</label>
+                    <div className="rounded-2xl border border-slate-200 bg-white/70 px-3 py-2">
+                      <div className="flex flex-wrap gap-1.5">
+                        {aliasList.length ? (
+                          aliasList.map((alias) => (
+                            <span
+                              key={alias}
+                              className="inline-flex items-center gap-2 rounded-full bg-slate-100/90 px-2.5 py-1 text-[11px] text-slate-700"
+                            >
+                              <span className="truncate max-w-[140px]">{alias}</span>
+                              <button
+                                type="button"
+                                onClick={() => removeAlias(alias)}
+                                className="text-slate-400 transition hover:text-rose-500"
+                                aria-label={`Supprimer l'alias ${alias}`}
+                              >
+                                <svg viewBox="0 0 20 20" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M6 6l8 8M14 6l-8 8" />
+                                </svg>
+                              </button>
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Aucun alias ajouté pour l'instant.</span>
+                        )}
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <input
+                          value={aliasDraft}
+                          onChange={(e) => setAliasDraft(e.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' || event.key === ',') {
+                              event.preventDefault()
+                              addAliasFromDraft()
+                            }
+                          }}
+                          className="flex-1 min-w-[160px] rounded-full border border-slate-200 bg-white/95 px-3 text-[12px] outline-none h-9 placeholder-slate-400 focus:ring-2 focus:ring-slate-300/80 focus:border-slate-300"
+                          placeholder={aliasList.length ? 'Ajouter un alias' : 'Ex : Savon noir Marrakech'}
+                        />
+                        <button
+                          type="button"
+                          onClick={addAliasFromDraft}
+                          disabled={!aliasDraft.trim()}
+                          className="h-9 px-4 rounded-full bg-slate-900/80 text-white text-[11px] font-medium shadow-sm disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          Ajouter
+                        </button>
+                      </div>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Ces alias servent à retrouver le produit pendant la synchronisation Shopify (ex : variantes, noms raccourcis).
+                    </p>
                   </div>
                   <div>
                     <label className={labelBase}>Prix de vente TTC</label>

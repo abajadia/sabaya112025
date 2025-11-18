@@ -89,7 +89,7 @@ export function ContactSelector({ category, selectedContactId, onSelectContact, 
           {loading ? (
             <p className="text-[11px] text-slate-500 text-center py-2">Chargement...</p>
           ) : (
-            <div className="max-h-[200px] overflow-y-auto space-y-1 rounded-2xl border border-white/60 bg-white/40 p-2">
+            <div className="max-h-[200px] overflow-y-auto rounded-2xl border border-white/60 bg-white/40 p-2 grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-4">
               {filteredContacts.length === 0 ? (
                 <p className="text-[11px] text-slate-500 text-center py-4">Aucun contact trouvé</p>
               ) : (
@@ -101,7 +101,7 @@ export function ContactSelector({ category, selectedContactId, onSelectContact, 
                       onSelectContact(contact)
                       setSearchTerm('')
                     }}
-                    className="w-full text-left rounded-xl border border-transparent bg-white/60 p-2 text-[12px] hover:border-blue-200 hover:bg-white/80 transition-colors"
+                    className="w-full h-full text-left rounded-xl border border-transparent bg-white/60 p-2 text-[12px] hover:border-blue-200 hover:bg-white/80 transition-colors"
                   >
                     <p className="font-medium text-slate-800">{contact.full_name}</p>
                     {contact.company && <p className="text-[10px] text-slate-500">{contact.company}</p>}

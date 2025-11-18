@@ -7,6 +7,7 @@ type Props = {
   onAddToCart: (product: Product, quantity: number) => void
   searchTerm: string
   onSearchTermChange: (value: string) => void
+  stockRefreshKey?: number
 }
 
 export function SabayaPOS({
@@ -14,6 +15,7 @@ export function SabayaPOS({
   onSelectContact,
   onAddToCart,
   searchTerm,
+  stockRefreshKey,
 }: Props) {
   return (
     <div className="space-y-6">
@@ -21,6 +23,7 @@ export function SabayaPOS({
         depotId="sabaya"
         onAddToCart={onAddToCart}
         searchTerm={searchTerm}
+        refreshKey={stockRefreshKey}
       />
     </div>
   )

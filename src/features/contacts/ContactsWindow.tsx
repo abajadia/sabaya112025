@@ -18,21 +18,33 @@ type Contact = {
   telFormatted: string
   email: string
   ville?: string
+  adresse?: string
   fonction?: string
   ice?: string
   situation?: string
   created_at?: string
 }
 
-type ContactPayload = Omit<Contact, 'id' | 'created_at' | 'telFormatted'>
+export type ContactPayload = {
+  nom: string
+  societe: string
+  categorie: string
+  tel: string
+  email: string
+  adresse?: string
+  fonction?: string
+  ice?: string
+  ville: string
+  situation?: string
+}
+
+export type ContactFormInitialValues = Partial<ContactPayload> & { telFormatted?: string }
 
 type ContactFilters = {
   categories: string[]
   fonctions: string[]
 }
 
-const CONTACTS_STORAGE_KEY = 'contacts_all'
-const CONTACTS_EXTRA_KEY = 'contacts_extra'
 const MAD_FORMATTER = new Intl.NumberFormat('de-DE', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
@@ -44,8 +56,30 @@ const DEFAULT_FILTERS: ContactFilters = {
   fonctions: [],
 }
 
-// Legacy demo contacts used in early prototypes should not leak into the UI.
-const LEGACY_SAMPLE_CONTACT_IDS = new Set(['1', '2', '3', '4', '5'])
+const CATEGORY_LABEL_TO_TYPE: Record<string, string> = {
+  'E-commerce': 'e-commerce',
+  Beauty: 'beauty',
+  Grossistes: 'grossiste',
+  'Équipe': 'equipe',
+  Fournisseurs: 'fournisseur',
+  Prestataire: 'prestataire',
+  Consignation: 'consignation',
+}
+
+const TYPE_TO_CATEGORY_LABEL: Record<string, string> = Object.fromEntries(
+  Object.entries(CATEGORY_LABEL_TO_TYPE).map(([label, type]) => [type, label])
+)
+
+const mapCategoryLabelToType = (label: string | undefined | null): string => {
+  if (!label) return 'client'
+  const normalized = label.trim()
+  return CATEGORY_LABEL_TO_TYPE[normalized] ?? 'client'
+}
+
+const mapTypeToCategory = (type: string | undefined | null): string => {
+  if (!type) return 'E-commerce'
+  return TYPE_TO_CATEGORY_LABEL[type] ?? 'E-commerce'
+}
 
 const FUNCTION_OPTIONS = [
   'Directeur Général',
@@ -104,25 +138,29 @@ function cryptoRandomId(): string {
 
 function mapRowToContact(row: any): Contact {
   const fallbackId = cryptoRandomId()
-  const fullName = row?.full_name ?? row?.nom ?? ''
-  const category = row?.category ?? row?.categorie ?? ''
-  const company = row?.company ?? row?.societe ?? ''
+  const fullName = row?.display_name ?? row?.full_name ?? row?.nom ?? ''
+  const categoryLabel = mapTypeToCategory(row?.type ?? row?.category)
+  const company = row?.company_name ?? row?.company ?? row?.societe ?? ''
   const phone = row?.phone ?? row?.tel ?? ''
   const normalizedPhone = normalizePhoneDigits(String(phone ?? ''))
   const formattedPhone = normalizedPhone ? formatPhoneNumber(normalizedPhone) : String(phone ?? '').trim()
   const email = row?.email ?? ''
+  const solde = typeof row?.solde_initial === 'number' ? row.solde_initial : row?.initial_balance_mad ?? 0
+  const isCredit = row?.solde_initial_is_credit ?? true
+  const signedSolde = isCredit ? solde : -solde
   const contact: Contact = {
     id: String(row?.id ?? fallbackId),
     nom: String(fullName ?? '').trim() || 'Contact',
     societe: String(company ?? '').trim(),
-    categorie: String(category ?? '').trim() || 'E-commerce',
+    categorie: categoryLabel,
     tel: normalizedPhone || String(phone ?? '').trim(),
     telFormatted: formattedPhone,
     email: String(email ?? '').trim(),
-    fonction: trimOrNull(row?.role ?? row?.fonction) ?? undefined,
+    fonction: trimOrNull(row?.role_title ?? row?.role ?? row?.fonction) ?? undefined,
     ice: trimOrNull(row?.ice) ?? undefined,
     ville: trimOrNull(row?.city ?? row?.ville) ?? undefined,
-    situation: formatMadValue(row?.initial_balance_mad ?? row?.situation),
+    adresse: trimOrNull(row?.address ?? row?.adresse) ?? undefined,
+    situation: formatMadValue(signedSolde),
     created_at: row?.created_at ? new Date(row.created_at).toLocaleDateString('fr-FR') : undefined,
   }
   return contact
@@ -134,64 +172,23 @@ function sortContacts(list: Contact[]): Contact[] {
   )
 }
 
-function mergeContacts(primary: Contact[], extras: Contact[]): Contact[] {
-  if (!extras.length) return sortContacts(primary)
-  const map = new Map<string, Contact>()
-  for (const extra of extras) map.set(extra.id, extra)
-  for (const item of primary) map.set(item.id, item)
-  return sortContacts(Array.from(map.values()))
-}
-
-function readLocalContacts(): Contact[] {
-  if (typeof window === 'undefined') return []
-  try {
-    const raw = window.localStorage.getItem(CONTACTS_STORAGE_KEY)
-    if (!raw) return []
-    const arr = JSON.parse(raw)
-    if (!Array.isArray(arr)) return []
-    const filtered = arr.filter((row: any) => {
-      const id = typeof row?.id === 'number' ? String(row.id) : String(row?.id ?? '').trim()
-      return id ? !LEGACY_SAMPLE_CONTACT_IDS.has(id) : true
-    })
-    return filtered.map((row) => mapRowToContact(row))
-  } catch {
-    return []
-  }
-}
-
-function readExtraContacts(): Contact[] {
-  if (typeof window === 'undefined') return []
-  try {
-    const raw = window.localStorage.getItem(CONTACTS_EXTRA_KEY)
-    if (!raw) return []
-    const arr = JSON.parse(raw)
-    if (!Array.isArray(arr)) return []
-    return arr.map((row) => mapRowToContact(row))
-  } catch {
-    return []
-  }
-}
-
-function saveLocalContacts(list: Contact[]) {
-  if (typeof window === 'undefined') return
-  try {
-    window.localStorage.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(list))
-  } catch {}
-}
-
-function buildContactRecord(payload: ContactPayload, opts?: { id?: string }) {
+export function buildContactRecord(payload: ContactPayload, opts?: { id?: string }) {
   const phoneDigits = normalizePhoneDigits(payload.tel)
+  const rawSolde = parseSituationToNumber(payload.situation) ?? 0
+  const isCredit = rawSolde >= 0
   const record: Record<string, any> = {
-    full_name: payload.nom.trim(),
-    company: trimOrNull(payload.societe),
-    category: payload.categorie.trim(),
+    display_name: payload.nom.trim(),
+    company_name: trimOrNull(payload.societe),
+    type: mapCategoryLabelToType(payload.categorie),
     phone: phoneDigits || null,
     email: trimOrNull(payload.email),
-    role: trimOrNull(payload.fonction),
+    role_title: trimOrNull(payload.fonction),
     ice: trimOrNull(payload.ice),
     city: trimOrNull(payload.ville),
-    initial_balance_mad: parseSituationToNumber(payload.situation),
-    notes: null,
+    address: trimOrNull(payload.adresse),
+    note: null,
+    solde_initial: Math.abs(rawSolde),
+    solde_initial_is_credit: isCredit,
   }
   if (opts?.id) record.id = opts.id
   return record
@@ -200,10 +197,12 @@ function buildContactRecord(payload: ContactPayload, opts?: { id?: string }) {
 function categoryDotClass(c: string) {
   const map: Record<string, string> = {
     'E-commerce': 'bg-sky-500/80',
+    'Beauty': 'bg-pink-500/80',
     'Grossistes': 'bg-violet-500/80',
     'Équipe': 'bg-emerald-500/80',
     'Fournisseurs': 'bg-amber-500/80',
-    'Consignation': 'bg-rose-500/80',
+    'Prestataire': 'bg-sky-600/80',
+    'Consignation': 'bg-slate-700/80',
   }
   return map[c] ?? 'bg-slate-500/80'
 }
@@ -258,13 +257,8 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
       }
     | null
   >(null)
-  const [contacts, setContacts] = useState<Contact[]>(() => {
-    const local = readLocalContacts()
-    if (local.length) return sortContacts(local)
-    return []
-  })
+  const [contacts, setContacts] = useState<Contact[]>([])
   const contactsRef = useRef<Contact[]>([])
-  const extrasRef = useRef<Contact[]>([])
   const [loadingRemote, setLoadingRemote] = useState(false)
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set())
@@ -279,10 +273,10 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
     // Filter by tab
     if (activeTab !== 'Tous') {
       if (activeTab === 'Clients') {
-        const clientCats = new Set(['E-commerce', 'Grossistes', 'Consignation'])
+        const clientCats = new Set(['E-commerce', 'Beauty', 'Grossistes', 'Consignation'])
         list = list.filter((c) => clientCats.has(c.categorie))
       } else if (activeTab === 'Fournisseurs') {
-        list = list.filter((c) => c.categorie === 'Fournisseurs')
+        list = list.filter((c) => c.categorie === 'Fournisseurs' || c.categorie === 'Prestataire')
       } else if (activeTab === 'Équipe') {
         list = list.filter((c) => c.categorie === 'Équipe')
       }
@@ -346,11 +340,31 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
     })
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'fr', { sensitivity: 'base', numeric: true }))
   }, [contacts])
+  const [categorySearch, setCategorySearch] = useState('')
+  const [fonctionSearch, setFonctionSearch] = useState('')
+  const filteredCategoryOptions = useMemo(() => {
+    const q = categorySearch.trim().toLowerCase()
+    if (!q) return categoryOptions
+    return categoryOptions.filter((value) => value.toLowerCase().includes(q))
+  }, [categoryOptions, categorySearch])
+  const filteredFonctionOptions = useMemo(() => {
+    const q = fonctionSearch.trim().toLowerCase()
+    if (!q) return fonctionOptions
+    return fonctionOptions.filter((value) => value.toLowerCase().includes(q))
+  }, [fonctionOptions, fonctionSearch])
+  useEffect(() => {
+    if (!filtersOpen) {
+      setCategorySearch('')
+      setFonctionSearch('')
+    }
+  }, [filtersOpen])
 
   const pillBaseClass =
     'rounded-full border px-3 py-1.5 text-[12px] font-medium transition-all duration-200 ease-out shadow-[0_2px_6px_rgba(15,23,42,0.08)] backdrop-blur-sm hover:-translate-y-0.5 active:translate-y-0'
   const listButtonBaseClass =
     'flex w-full items-center justify-between rounded-2xl border px-4 py-2.5 text-[13px] font-medium transition-all duration-200 ease-out shadow-[0_1px_4px_rgba(15,23,42,0.08)] bg-white/80 backdrop-blur-sm hover:-translate-y-0.5 active:translate-y-0'
+  const filterSearchInputClass =
+    'h-8 w-full rounded-2xl border border-slate-200 bg-white/80 pl-8 pr-3 text-[11px] text-slate-700 placeholder-slate-400 outline-none transition focus:border-slate-300 focus:ring-2 focus:ring-slate-200'
 
   const filterButtonClassName = `inline-flex items-center gap-1 h-7 px-3 rounded-2xl border text-[12px] transition-colors ${
     filtersOpen || hasActiveFilters
@@ -516,20 +530,6 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
     }
   }, [filtersOpen, updateFilterPopoverCoords])
 
-  // Merge any extra contacts saved by other modules (e.g., product supplier creation)
-  useEffect(() => {
-    const extras = readExtraContacts()
-    if (extras.length) {
-      extrasRef.current = extras
-      setContacts((prev) => mergeContacts(prev, extras))
-    }
-  }, [])
-
-  // Persist current list to localStorage for cross-module access
-  useEffect(() => {
-    saveLocalContacts(contacts)
-  }, [contacts])
-
   useEffect(() => {
     contactsRef.current = contacts
   }, [contacts])
@@ -544,29 +544,18 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
         const { data, error } = await supabase
           .from('contacts')
           .select(
-            'id,full_name,company,category,phone,email,role,ice,city,initial_balance_mad,created_at'
+            'id,display_name,company_name,type,phone,email,role_title,ice,city,address,note,solde_initial,solde_initial_is_credit,created_at'
           )
           .order('created_at', { ascending: false })
         if (error) throw error
-        const remoteList = (data ?? []).map(mapRowToContact)
-        const extras = extrasRef.current
-        const merged = mergeContacts(remoteList, extras)
+        const remoteList = sortContacts((data ?? []).map(mapRowToContact))
         if (!cancelled) {
-          if (remoteList.length || extras.length) {
-            setContacts(merged)
-          } else {
-            setContacts([])
-          }
+          setContacts(remoteList)
         }
       } catch (err) {
         if (!cancelled) {
           console.error('Supabase contacts fetch failed', err)
           setFetchError('Impossible de synchroniser les contacts pour le moment.')
-          const local = readLocalContacts()
-          if (local.length) {
-            const extras = extrasRef.current
-            setContacts(mergeContacts(local, extras))
-          }
         }
       } finally {
         if (!cancelled) setLoadingRemote(false)
@@ -596,8 +585,7 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
         .select()
         .maybeSingle()
       if (error) throw error
-      const created = mapRowToContact({ ...record, ...data })
-      extrasRef.current = extrasRef.current.filter((c) => c.id !== created.id)
+      const created = mapRowToContact(data ?? record)
       upsertContact(created)
     },
     [upsertContact]
@@ -614,21 +602,7 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
         .select()
         .maybeSingle()
       if (error) throw error
-      const fallback = contactsRef.current.find((c) => c.id === id)
-      const mergedRow = {
-        id,
-        full_name: record.full_name ?? fallback?.nom,
-        company: record.company ?? fallback?.societe,
-        category: record.category ?? fallback?.categorie,
-        phone: record.phone ?? fallback?.tel,
-        email: record.email ?? fallback?.email,
-        role: record.role ?? fallback?.fonction,
-        ice: record.ice ?? fallback?.ice,
-        city: record.city ?? fallback?.ville,
-        initial_balance_mad:
-          record.initial_balance_mad ?? parseSituationToNumber(fallback?.situation ?? ''),
-      }
-      const updated = mapRowToContact({ ...mergedRow, ...data })
+      const updated = mapRowToContact(data ?? record)
       upsertContact(updated)
     },
     [upsertContact]
@@ -645,7 +619,6 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
       try {
         const { error } = await supabase.from('contacts').delete().eq('id', contact.id)
         if (error) throw error
-        extrasRef.current = extrasRef.current.filter((c) => c.id !== contact.id)
         setContacts((prev) => prev.filter((c) => c.id !== contact.id))
       } catch (err) {
         console.error('Supabase contacts delete failed', err)
@@ -727,6 +700,7 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
                   email: contact.email,
                   fonction: contact.fonction,
                   ville: contact.ville,
+                  adresse: contact.adresse,
                   ice: contact.ice,
                   situation: contact.situation,
                   created_at: contact.created_at,
@@ -873,35 +847,63 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
                       </div>
                       <div
                         ref={filterPopoverRef}
-                        className="pointer-events-auto fixed z-[120] w-[345px] origin-top transform -translate-x-1/2 scale-[0.94] rounded-3xl bg-white/75 p-5 text-slate-800 shadow-[0_32px_80px_-32px_rgba(15,23,42,0.55)] ring-1 ring-black/5 backdrop-blur-2xl flex flex-col items-stretch text-center gap-5"
+                        className="pointer-events-auto fixed z-[120] w-[640px] origin-top transform -translate-x-1/2 scale-[0.94] rounded-3xl bg-white/75 p-6 text-slate-800 shadow-[0_32px_80px_-32px_rgba(15,23,42,0.55)] ring-1 ring-black/5 backdrop-blur-2xl flex flex-col items-stretch text-center gap-5"
                         style={{ left: popoverLeft, top: popoverTop }}
                       >
-                        <div className="max-h-[368px] w-full space-y-5 overflow-y-auto pr-1.5">
+                        <div className="max-h-[368px] w-full overflow-y-auto pr-1.5">
+                          <div className="grid grid-cols-2 gap-5 items-start">
                           <section className="space-y-2.5">
                             <p className="text-[12px] font-semibold uppercase tracking-[0.18em] text-slate-500">Catégorie</p>
                             {categoryOptions.length ? (
-                              <div className="flex flex-wrap justify-center gap-3 rounded-[28px] border border-slate-200/80 bg-white/75 px-4 py-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)]">
-                                {categoryOptions.map((value) => {
-                                  const active = filters.categories.includes(value)
-                                  return (
-                                    <button
-                                      type="button"
-                                      key={value}
-                                      onClick={() => toggleListFilter('categories', value)}
-                                      className={`${pillBaseClass} ${
-                                        active
-                                          ? 'border-blue-300/80 bg-gradient-to-br from-blue-50 via-blue-50 to-blue-100 text-blue-700 shadow-[0_10px_24px_-12px_rgba(59,130,246,0.55)]'
-                                          : 'border-transparent bg-white/70 text-slate-600 hover:border-blue-200 hover:bg-blue-50/60 hover:text-blue-600 hover:shadow-[0_12px_26px_-18px_rgba(148,163,184,0.8)]'
-                                      }`}
-                                    >
-                                      <span className="inline-flex items-center gap-2">
-                                        <span className={`h-2.5 w-2.5 rounded-full ${categoryDotClass(value)}`} />
-                                        <span className="truncate max-w-[140px]">{value}</span>
-                                      </span>
-                                    </button>
-                                  )
-                                })}
-                              </div>
+                              <>
+                                <div className="relative">
+                                  <svg
+                                    viewBox="0 0 20 20"
+                                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.8"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  >
+                                    <circle cx="9" cy="9" r="6" />
+                                    <path d="M13.5 13.5L17 17" />
+                                  </svg>
+                                  <input
+                                    type="search"
+                                    className={filterSearchInputClass}
+                                    placeholder="Rechercher une catégorie"
+                                    value={categorySearch}
+                                    onChange={(e) => setCategorySearch(e.target.value)}
+                                  />
+                                </div>
+                                {filteredCategoryOptions.length ? (
+                                  <div className="flex flex-wrap justify-center gap-3 rounded-[28px] border border-slate-200/80 bg-white/75 px-4 py-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.65)]">
+                                    {filteredCategoryOptions.map((value) => {
+                                      const active = filters.categories.includes(value)
+                                      return (
+                                        <button
+                                          type="button"
+                                          key={value}
+                                          onClick={() => toggleListFilter('categories', value)}
+                                          className={`${pillBaseClass} ${
+                                            active
+                                              ? 'border-blue-300/80 bg-gradient-to-br from-blue-50 via-blue-50 to-blue-100 text-blue-700 shadow-[0_10px_24px_-12px_rgba(59,130,246,0.55)]'
+                                              : 'border-transparent bg-white/70 text-slate-600 hover:border-blue-200 hover:bg-blue-50/60 hover:text-blue-600 hover:shadow-[0_12px_26px_-18px_rgba(148,163,184,0.8)]'
+                                          }`}
+                                        >
+                                          <span className="inline-flex items-center gap-2">
+                                            <span className={`h-2.5 w-2.5 rounded-full ${categoryDotClass(value)}`} />
+                                            <span className="truncate max-w-[140px]">{value}</span>
+                                          </span>
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
+                                ) : (
+                                  <p className="mt-4 text-[12px] text-slate-400">Aucun résultat trouvé.</p>
+                                )}
+                              </>
                             ) : (
                               <p className="mt-2 text-[12px] text-slate-400">Aucune catégorie enregistrée.</p>
                             )}
@@ -910,55 +912,83 @@ export function ContactsWindow({ open, openSignal = 0, onClose, editIconSymbol =
                           <section className="space-y-2.5">
                             <p className="text-[12px] font-semibold uppercase tracking-[0.18em] text-slate-500">Fonction</p>
                             {fonctionOptions.length ? (
-                              <div className="rounded-[28px] border border-slate-200/80 bg-slate-50/80 px-3.5 py-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.7)]">
-                                <div className="flex max-h-[9rem] flex-col gap-2 overflow-y-auto pr-1">
-                                  {fonctionOptions.map((value) => {
-                                    const active = filters.fonctions.includes(value)
-                                    return (
-                                      <button
-                                        type="button"
-                                        key={value}
-                                        onClick={() => toggleListFilter('fonctions', value)}
-                                        className={`${listButtonBaseClass} ${
-                                          active
-                                            ? 'border-blue-300/80 bg-gradient-to-r from-blue-50 via-blue-50 to-blue-100 text-blue-700 shadow-[0_16px_36px_-20px_rgba(59,130,246,0.65)]'
-                                            : 'border-transparent text-slate-600 hover:border-slate-200/80 hover:bg-white/90 hover:shadow-[0_14px_28px_-24px_rgba(148,163,184,0.9)]'
-                                        }`}
-                                      >
-                                        <span className="truncate text-center">{value}</span>
-                                        <span
-                                          className={`grid h-5 w-5 place-items-center rounded-full border text-[10px] ${
-                                            active
-                                              ? 'border-blue-400/80 bg-blue-500 text-white shadow-[0_2px_6px_rgba(59,130,246,0.4)]'
-                                              : 'border-slate-200 text-slate-400 bg-white/80'
-                                          }`}
-                                          aria-hidden="true"
-                                        >
-                                          {active ? (
-                                            <svg
-                                              viewBox="0 0 20 20"
-                                              className="h-3 w-3"
-                                              fill="none"
-                                              stroke="currentColor"
-                                              strokeWidth="2"
-                                              strokeLinecap="round"
-                                              strokeLinejoin="round"
-                                            >
-                                              <path d="m5 10 3 3 7-7" />
-                                            </svg>
-                                          ) : (
-                                            <span>—</span>
-                                          )}
-                                        </span>
-                                      </button>
-                                    )
-                                  })}
+                              <>
+                                <div className="relative">
+                                  <svg
+                                    viewBox="0 0 20 20"
+                                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.8"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  >
+                                    <circle cx="9" cy="9" r="6" />
+                                    <path d="M13.5 13.5L17 17" />
+                                  </svg>
+                                  <input
+                                    type="search"
+                                    className={filterSearchInputClass}
+                                    placeholder="Rechercher une fonction"
+                                    value={fonctionSearch}
+                                    onChange={(e) => setFonctionSearch(e.target.value)}
+                                  />
                                 </div>
-                              </div>
+                                {filteredFonctionOptions.length ? (
+                                  <div className="rounded-[28px] border border-slate-200/80 bg-slate-50/80 px-3.5 py-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.7)]">
+                                    <div className="flex max-h-[9rem] flex-col gap-2 overflow-y-auto pr-1">
+                                      {filteredFonctionOptions.map((value) => {
+                                        const active = filters.fonctions.includes(value)
+                                        return (
+                                          <button
+                                            type="button"
+                                            key={value}
+                                            onClick={() => toggleListFilter('fonctions', value)}
+                                            className={`${listButtonBaseClass} ${
+                                              active
+                                                ? 'border-blue-300/80 bg-gradient-to-r from-blue-50 via-blue-50 to-blue-100 text-blue-700 shadow-[0_16px_36px_-20px_rgba(59,130,246,0.65)]'
+                                                : 'border-transparent text-slate-600 hover:border-slate-200/80 hover:bg-white/90 hover:shadow-[0_14px_28px_-24px_rgba(148,163,184,0.9)]'
+                                            }`}
+                                          >
+                                            <span className="truncate text-center">{value}</span>
+                                            <span
+                                              className={`grid h-5 w-5 place-items-center rounded-full border text-[10px] ${
+                                                active
+                                                  ? 'border-blue-400/80 bg-blue-500 text-white shadow-[0_2px_6px_rgba(59,130,246,0.4)]'
+                                                  : 'border-slate-200 text-slate-400 bg-white/80'
+                                              }`}
+                                              aria-hidden="true"
+                                            >
+                                              {active ? (
+                                                <svg
+                                                  viewBox="0 0 20 20"
+                                                  className="h-3 w-3"
+                                                  fill="none"
+                                                  stroke="currentColor"
+                                                  strokeWidth="2"
+                                                  strokeLinecap="round"
+                                                  strokeLinejoin="round"
+                                                >
+                                                  <path d="m5 10 3 3 7-7" />
+                                                </svg>
+                                              ) : (
+                                                <span>—</span>
+                                              )}
+                                            </span>
+                                          </button>
+                                        )
+                                      })}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <p className="mt-4 text-[12px] text-slate-400">Aucun résultat trouvé.</p>
+                                )}
+                              </>
                             ) : (
                               <p className="mt-2 text-[12px] text-slate-400">Aucune fonction renseignée.</p>
                             )}
                           </section>
+                          </div>
                         </div>
                         <div className="rounded-2xl bg-white/70 px-5 py-2.5 text-[12px] text-slate-500 shadow-[inset_0_1px_0_rgba(255,255,255,0.7)] flex flex-col items-center gap-1.5">
                           <span>{hasActiveFilters ? `${activeFiltersCount} filtre${activeFiltersCount > 1 ? 's' : ''} actif${activeFiltersCount > 1 ? 's' : ''}` : 'Aucun filtre actif'}</span>
@@ -1181,7 +1211,19 @@ function NewContactButton({ onCreate }: { onCreate: (payload: ContactPayload) =>
   )
 }
 
-function ContactFormWindow({ title, onCancel, onSubmit, initial }: { title: string; initial?: Partial<Contact>; onCancel: () => void; onSubmit: (c: ContactPayload) => Promise<void> }) {
+export function ContactFormWindow({
+  title,
+  onCancel,
+  onSubmit,
+  initial,
+  lockedCategory,
+}: {
+  title: string
+  initial?: ContactFormInitialValues
+  lockedCategory?: string
+  onCancel: () => void
+  onSubmit: (c: ContactPayload) => Promise<void>
+}) {
   const initialTel = (() => {
     if (initial?.telFormatted) return initial.telFormatted
     if (initial?.tel) return formatPhoneNumber(initial.tel)
@@ -1190,9 +1232,10 @@ function ContactFormWindow({ title, onCancel, onSubmit, initial }: { title: stri
   const [form, setForm] = useState<ContactPayload>({
     nom: initial?.nom ?? '',
     societe: initial?.societe ?? '',
-    categorie: initial?.categorie ?? 'E-commerce',
+    categorie: lockedCategory ?? initial?.categorie ?? 'E-commerce',
     tel: initialTel,
     email: initial?.email ?? '',
+    adresse: initial?.adresse ?? '',
     fonction: initial?.fonction ?? '',
     ice: initial?.ice ?? '',
     ville: initial?.ville ?? '',
@@ -1252,15 +1295,17 @@ function ContactFormWindow({ title, onCancel, onSubmit, initial }: { title: stri
     setForm((prev) => ({ ...prev, fonction: value }))
   }, [])
 
-  const categories = ['E-commerce', 'Grossistes', 'Équipe', 'Fournisseurs', 'Consignation']
-  const windowHeight = fonctionChoice === 'Autre' ? 504 : 460
+  const categories = ['E-commerce', 'Beauty', 'Grossistes', 'Équipe', 'Fournisseurs', 'Prestataire', 'Consignation']
+  const windowHeight = fonctionChoice === 'Autre' ? 560 : 516
+
+  useEffect(() => {
+    if (!lockedCategory) return
+    setForm((prev) => ({ ...prev, categorie: lockedCategory }))
+  }, [lockedCategory])
 
   function validate(): boolean {
     const e: typeof errors = {}
     if (!form.nom.trim()) e.nom = 'Nom requis'
-    if (!form.categorie?.trim()) e.categorie = 'Catégorie requise'
-    if (!normalizePhoneDigits(form.tel)) e.tel = 'Téléphone requis'
-    if (!form.ville?.trim()) e.ville = 'Ville requise'
     setErrors(e)
     return Object.keys(e).length === 0
   }
@@ -1278,6 +1323,7 @@ function ContactFormWindow({ title, onCancel, onSubmit, initial }: { title: stri
       categorie: form.categorie.trim(),
       tel: normalizedTel,
       email: form.email.trim(),
+      adresse: (form.adresse ?? '').trim(),
       fonction: (form.fonction ?? '').trim(),
       ice: (form.ice ?? '').trim(),
       ville: (form.ville ?? '').trim(),
@@ -1345,13 +1391,19 @@ function ContactFormWindow({ title, onCancel, onSubmit, initial }: { title: stri
               </div>
               <div>
                 <label className={labelBase}>Catégorie</label>
-                <Select
-                  value={form.categorie}
-                  onChange={(value) => setForm((prev) => ({ ...prev, categorie: value }))}
-                  options={categories}
-                  disabled={submitting}
-                  placeholder="Sélectionner…"
-                />
+                {lockedCategory ? (
+                  <div className="h-8 rounded-full border border-slate-200 bg-white/70 px-4 text-[11px] font-medium text-slate-600 flex items-center">
+                    {lockedCategory}
+                  </div>
+                ) : (
+                  <Select
+                    value={form.categorie}
+                    onChange={(value) => setForm((prev) => ({ ...prev, categorie: value }))}
+                    options={categories}
+                    disabled={submitting}
+                    placeholder="Sélectionner…"
+                  />
+                )}
               </div>
               <div>
                 <label className={labelBase}>Téléphone</label>
@@ -1457,6 +1509,16 @@ function ContactFormWindow({ title, onCancel, onSubmit, initial }: { title: stri
                     className={`${inputBase} pl-9 pr-2 ${situNeg ? 'text-rose-600' : situationValue ? 'text-emerald-600' : 'text-slate-900'} ${submitting ? 'opacity-80' : ''}`}
                   />
                 </div>
+              </div>
+              <div className="col-span-2">
+                <label className={labelBase}>Adresse</label>
+                <input
+                  className={inputBase}
+                  value={form.adresse ?? ''}
+                  onChange={(e) => setForm({ ...form, adresse: e.target.value })}
+                  disabled={submitting}
+                  placeholder="ex: 12 Rue Al Massira, Casablanca"
+                />
               </div>
             </div>
           </div>

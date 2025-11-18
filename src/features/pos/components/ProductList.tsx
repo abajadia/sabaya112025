@@ -7,9 +7,10 @@ type Props = {
   depotId: DepotId
   onAddToCart: (product: Product, quantity: number) => void
   searchTerm: string
+  refreshKey?: number
 }
 
-export function ProductList({ depotId, onAddToCart, searchTerm }: Props) {
+export function ProductList({ depotId, onAddToCart, searchTerm, refreshKey = 0 }: Props) {
   const [products, setProducts] = useState<Product[]>([])
   const [loading, setLoading] = useState(false)
   const [quantities, setQuantities] = useState<Record<string, number>>({})
@@ -112,63 +113,100 @@ export function ProductList({ depotId, onAddToCart, searchTerm }: Props) {
     async function fetchProductsAndPacks() {
       setLoading(true)
       try {
-        const [productsResult, stockResult, packsResult] = await Promise.all([
-          supabase.from('products').select('*').order('name'),
-          supabase.from('inventory_stock').select('*'),
-          supabase.from('packs').select('*').order('name'),
-        ])
+        const poolPromise =
+          depotId === 'consignations'
+            ? supabase.from('consignment_pool_stock').select('product_id, available_quantity')
+            : Promise.resolve<{ data: { product_id: string; available_quantity: number }[] | null; error: null }>({
+                data: null,
+                error: null,
+              })
 
-        if (cancelled) return
+        const [productsResult, stockResult, packsResult, poolResult] = await Promise.all([
+        supabase.from('products').select('*').order('name'),
+        supabase.from('inventory_stock').select('*'),
+        supabase.from('packs').select('*').order('name'),
+        poolPromise,
+      ])
 
-        if (productsResult.error) throw productsResult.error
-        if (stockResult.error) throw stockResult.error
-        if (packsResult.error) {
-          console.warn('Error fetching packs for POS:', packsResult.error)
+      if (productsResult.error) throw productsResult.error
+      if (stockResult.error) throw stockResult.error
+      if (packsResult.error) {
+        console.warn('Error fetching packs for POS:', packsResult.error)
+      }
+      if (poolResult && 'error' in poolResult && poolResult.error) {
+        console.warn('Error fetching consignment pool stock:', poolResult.error)
+      }
+
+      const stockRows = stockResult.data ?? []
+      const stockByProductId = new Map<string, any>()
+      stockRows.forEach((row: any) => {
+        if (row?.product_id) {
+          stockByProductId.set(row.product_id, row)
         }
+      })
 
-        const stockRows = stockResult.data ?? []
-        const stockByProductId = new Map<string, any>()
-        stockRows.forEach((row: any) => {
+      const consignmentPoolMap = new Map<string, number>()
+      if (poolResult && 'data' in poolResult && Array.isArray(poolResult.data)) {
+        poolResult.data.forEach((row) => {
           if (row?.product_id) {
-            stockByProductId.set(row.product_id, row)
+            const qty = Number(row.available_quantity ?? 0)
+            consignmentPoolMap.set(row.product_id, Number.isFinite(qty) ? Math.max(0, qty) : 0)
           }
         })
+      }
 
-        const baseProducts: Product[] = (productsResult.data ?? []).map((product: any) => {
-          const stockRecord = product?.id ? stockByProductId.get(product.id) : null
+      const baseProducts: Product[] = (productsResult.data ?? []).map((product: any) => {
+        const stockRecord = product?.id ? stockByProductId.get(product.id) : null
+        const poolAvailable = consignmentPoolMap.get(product.id)
+        const depotQuantities = stockRecord?.depot_quantities ?? {}
+        const enhancedDepots =
+          typeof poolAvailable === 'number' && depotId === 'consignations'
+            ? { ...depotQuantities, consignations: poolAvailable }
+            : depotQuantities
+        const enhancedTotal =
+          typeof poolAvailable === 'number' && depotId === 'consignations'
+            ? poolAvailable
+            : Number(stockRecord?.total_quantity ?? 0)
+        return {
+          ...product,
+          alerts: product.alerts ?? product.stock_alerts ?? undefined,
+          stock: stockRecord
+            ? {
+                total: enhancedTotal,
+                depots: enhancedDepots,
+              }
+            : typeof poolAvailable === 'number' && depotId === 'consignations'
+            ? {
+                total: poolAvailable,
+                depots: { consignations: poolAvailable },
+              }
+            : undefined,
+        }
+      })
+
+      const packProducts: Product[] = (packsResult.data ?? [])
+        .map((pack: any) => {
+          const packId = typeof pack?.id === 'string' ? pack.id : null
+          if (!packId) return null
+          const items = sanitizePackItems(pack?.items)
+          const stock = computePackStock(items, stockByProductId)
           return {
-            ...product,
-            alerts: product.alerts ?? product.stock_alerts ?? undefined,
-            stock: stockRecord
-              ? {
-                  total: Number(stockRecord.total_quantity ?? 0),
-                  depots: stockRecord.depot_quantities ?? {},
-                }
-              : undefined,
-          }
+            id: packId,
+            name: pack.name ?? 'Pack',
+            price: Number(pack.price ?? 0) || 0,
+            image: typeof pack.image === 'string' ? pack.image : undefined,
+            category: 'Pack',
+            alerts: {},
+            stock,
+            isPack: true,
+            packItems: items,
+          } satisfies Product
         })
-
-        const packProducts: Product[] = (packsResult.data ?? [])
-          .map((pack: any) => {
-            const packId = typeof pack?.id === 'string' ? pack.id : null
-            if (!packId) return null
-            const items = sanitizePackItems(pack?.items)
-            const stock = computePackStock(items, stockByProductId)
-            return {
-              id: packId,
-              name: pack.name ?? 'Pack',
-              price: Number(pack.price ?? 0) || 0,
-              image: typeof pack.image === 'string' ? pack.image : undefined,
-              category: 'Pack',
-              alerts: {},
-              stock,
-              isPack: true,
-              packItems: items,
-            } satisfies Product
-          })
-          .filter(Boolean) as Product[]
+        .filter(Boolean) as Product[]
 
         const combined = [...baseProducts, ...packProducts]
+
+        if (cancelled) return
 
         setProducts(combined)
 
@@ -193,7 +231,7 @@ export function ProductList({ depotId, onAddToCart, searchTerm }: Props) {
     return () => {
       cancelled = true
     }
-  }, [depotId])
+  }, [depotId, refreshKey])
 
   const parseMaybeNumber = (value: unknown): number | null => {
     if (typeof value === 'number' && Number.isFinite(value)) return value

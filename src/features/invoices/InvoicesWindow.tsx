@@ -15,8 +15,9 @@ import { NumberInput } from '@/shared/components/NumberInput'
 import { Select, type Option } from '@/shared/components/Select'
 import { formatFr } from '@/shared/utils/number'
 import { supabase } from '@/shared/supabase/client'
-import type { Contact, PaymentMethod, SaleLine, SaleWithLines } from '@/shared/pos/types'
+import type { Contact, PaymentMethod, SaleWithLines } from '@/shared/pos/types'
 import { useMacScrollbar } from '@/shared/hooks/useMacScrollbar'
+import { normalizeSaleLineItems } from '@/shared/api/pos'
 
 type Props = {
   open: boolean
@@ -636,24 +637,6 @@ export function InvoicesWindow({ open, openSignal = 0, onClose }: Props) {
       if (salesFetchError) throw salesFetchError
 
       const rows = Array.isArray(salesData) ? salesData : []
-      const saleIds = rows.map((sale) => sale.id).filter((id): id is string => Boolean(id))
-
-      let linesBySale: Record<string, SaleLine[]> = {}
-      if (saleIds.length) {
-        const { data: saleLines, error: linesError } = await supabase
-          .from('sale_lines')
-          .select('*')
-          .in('sale_id', saleIds)
-        if (linesError) throw linesError
-        if (saleLines) {
-          linesBySale = saleLines.reduce<Record<string, SaleLine[]>>((acc, line) => {
-            if (!line.sale_id) return acc
-            if (!acc[line.sale_id]) acc[line.sale_id] = []
-            acc[line.sale_id].push(line as SaleLine)
-            return acc
-          }, {})
-        }
-      }
 
       const contactIds = rows
         .map((sale) => sale.contact_id)
@@ -676,7 +659,7 @@ export function InvoicesWindow({ open, openSignal = 0, onClose }: Props) {
 
       const normalized: SaleWithLines[] = rows.map((sale) => {
         const id = String(sale.id)
-        const saleLines = (linesBySale[id] || []).slice().sort((a, b) => a.created_at.localeCompare(b.created_at))
+        const saleLines = normalizeSaleLineItems((sale as any).line_items, id)
         return {
           ...(sale as SaleWithLines),
           id,

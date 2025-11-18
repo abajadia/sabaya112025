@@ -134,32 +134,42 @@ export function CashRegister({ depotId, onRegisterChange }: Props) {
 
   if (register && register.status === 'open') {
     return (
-      <div className="rounded-2xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-4">
-        <div>
-          <h3 className="text-[13px] font-semibold text-emerald-900 mb-2">💰 Caisse Ouverte</h3>
-          <div className="space-y-2 text-[12px]">
-            <div className="flex items-center justify-between">
-              <span className="text-emerald-700">Solde d'ouverture</span>
-              <span className="font-semibold text-emerald-900">
-                {formatFr(register.opening_balance || 0, 2)} DH
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-emerald-700">Ouvert le</span>
-              <span className="font-medium text-emerald-800">
-                {new Date(register.opened_at).toLocaleString('fr-FR')}
-              </span>
-            </div>
+      <div className="rounded-3xl border border-white/50 bg-white/75 p-5 shadow-[0_18px_40px_rgba(15,23,42,0.1)] backdrop-blur space-y-5">
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <span className="msr msr-thin text-[18px] text-emerald-500" aria-hidden="true">
+              lock_open_right
+            </span>
+            <h3 className="text-[15px] font-semibold text-slate-700">Caisse ouverte</h3>
+          </div>
+          <div className="rounded-2xl border border-emerald-100/80 bg-emerald-50/70 px-3 py-1.5 text-[11px] font-medium text-emerald-700">
+            {formatFr(register.opening_balance || 0, 2)} DH
           </div>
         </div>
 
-        <div className="border-t border-emerald-200 pt-4">
-          <h4 className="text-[12px] font-semibold text-emerald-900 mb-3">Fermeture de caisse</h4>
+        <div className="grid gap-3 text-[12px]">
+          <div className="flex items-center justify-between rounded-2xl border border-slate-100/80 bg-white/80 px-3 py-2">
+            <span className="text-slate-500">Solde d'ouverture</span>
+            <span className="font-semibold text-slate-700">{formatFr(register.opening_balance || 0, 2)} DH</span>
+          </div>
+          <div className="flex items-center justify-between rounded-2xl border border-slate-100/80 bg-white/80 px-3 py-2">
+            <span className="text-slate-500">Ouvert le</span>
+            <span className="font-medium text-slate-700">{new Date(register.opened_at).toLocaleString('fr-FR')}</span>
+          </div>
+        </div>
 
-          <div className="space-y-3">
+        <div className="rounded-2xl border border-slate-100/80 bg-slate-100/70 p-5 flex flex-col gap-6">
+          <div className="flex items-center gap-2 text-[12px] font-medium text-slate-700">
+            <span className="msr msr-thin text-[16px] text-rose-500" aria-hidden="true">
+              inventory_2
+            </span>
+            Fermeture de caisse
+          </div>
+
+          <div className="flex flex-col gap-4">
             <div>
-              <label className="text-[11px] font-medium text-emerald-700 block mb-1">
-                Solde réel compté (DH)
+              <label className="text-[11px] font-medium text-slate-600 block mb-1 pl-3">
+                Solde réel compté
               </label>
               <input
                 type="number"
@@ -167,20 +177,17 @@ export function CashRegister({ depotId, onRegisterChange }: Props) {
                 step={0.01}
                 value={actualBalance}
                 onChange={(e) => setActualBalance(Number(e.target.value))}
-                className="h-9 w-full rounded-xl border border-emerald-300 bg-white px-3 text-[12px] text-slate-700 outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-200"
+                className="h-10 w-full rounded-2xl border border-slate-200 bg-white px-3 text-[12px] text-slate-700 outline-none transition focus:border-slate-900/30 focus:ring-2 focus:ring-slate-900/10"
               />
             </div>
 
             <div>
-              <label className="text-[11px] font-medium text-emerald-700 block mb-1">
-                Notes (optionnel)
-              </label>
+              <label className="text-[11px] font-medium text-slate-600 block mb-1 pl-3">Notes</label>
               <textarea
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
                 rows={2}
-                className="w-full rounded-xl border border-emerald-300 bg-white px-3 py-2 text-[12px] text-slate-700 outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-200"
-                placeholder="Remarques sur la fermeture de caisse..."
+                className="w-full rounded-2xl border border-slate-200 bg-white px-3 py-2 text-[12px] text-slate-700 outline-none transition focus:border-slate-900/30 focus:ring-2 focus:ring-slate-900/10"
               />
             </div>
 
@@ -188,7 +195,7 @@ export function CashRegister({ depotId, onRegisterChange }: Props) {
               type="button"
               disabled={isProcessing || actualBalance === 0}
               onClick={handleCloseRegister}
-              className="w-full rounded-full bg-emerald-600 py-2.5 text-[12px] font-semibold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="pt-1 w-full rounded-2xl bg-slate-900 py-2.5 text-[12px] font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               Fermer la caisse
             </button>
@@ -199,14 +206,21 @@ export function CashRegister({ depotId, onRegisterChange }: Props) {
   }
 
   return (
-    <div className="rounded-2xl border border-slate-200 bg-slate-50/50 p-4 space-y-4">
-      <div>
-        <h3 className="text-[13px] font-semibold text-slate-800 mb-2">💰 Caisse Fermée</h3>
-        <p className="text-[11px] text-slate-600">Ouvrez la caisse pour commencer à enregistrer des ventes</p>
+    <div className="rounded-3xl border border-white/50 bg-white/75 p-5 shadow-[0_18px_40px_rgba(15,23,42,0.1)] backdrop-blur space-y-4">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2">
+          <span className="msr msr-thin text-[18px] text-slate-500" aria-hidden="true">
+            lock
+          </span>
+          <h3 className="text-[15px] font-semibold text-slate-700">Caisse fermée</h3>
+        </div>
+        <div className="rounded-full border border-slate-200 px-3 py-1 text-[11px] text-slate-500 bg-white/80">
+          En attente d'ouverture
+        </div>
       </div>
 
-      <div>
-        <label className="text-[11px] font-medium text-slate-700 block mb-1">
+      <div className="space-y-2">
+        <label className="text-[11px] font-medium text-slate-600 block">
           Solde d'ouverture (DH)
         </label>
         <input
@@ -215,7 +229,7 @@ export function CashRegister({ depotId, onRegisterChange }: Props) {
           step={0.01}
           value={openingBalance}
           onChange={(e) => setOpeningBalance(Number(e.target.value))}
-          className="h-9 w-full rounded-xl border border-slate-300 bg-white px-3 text-[12px] text-slate-700 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-200"
+          className="h-10 w-full rounded-2xl border border-slate-200 bg-white px-3 text-[12px] text-slate-700 outline-none transition focus:border-slate-900/30 focus:ring-2 focus:ring-slate-900/10"
         />
       </div>
 
@@ -223,7 +237,7 @@ export function CashRegister({ depotId, onRegisterChange }: Props) {
         type="button"
         disabled={isProcessing}
         onClick={handleOpenRegister}
-        className="w-full rounded-full bg-blue-600 py-2.5 text-[12px] font-semibold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+        className="w-full rounded-2xl bg-slate-900 py-2.5 text-[12px] font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
       >
         Ouvrir la caisse
       </button>

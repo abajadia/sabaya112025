@@ -12,6 +12,7 @@ import { InvoicesWindow } from '@/features/invoices/InvoicesWindow'
 import { useSettings, DEFAULT_WALLPAPER } from '@/shared/state/settings'
 import { CopilotWindow } from '@/features/copilot/CopilotWindow'
 import { DashboardWindow } from '@/features/dashboard/DashboardWindow'
+import { ReportsWindow } from '@/features/reports/ReportsWindow'
 
 const demoWallpaper = DEFAULT_WALLPAPER
 
@@ -38,6 +39,8 @@ export function DesktopPage() {
   const [copilotOpen, setCopilotOpen] = useState(false)
   const [copilotSignal, setCopilotSignal] = useState(0)
   const [copilotInitialQuestion, setCopilotInitialQuestion] = useState<string | null>(null)
+  const [reportsOpen, setReportsOpen] = useState(false)
+  const [reportsSignal, setReportsSignal] = useState(0)
 
   const minimizeAllExceptCopilot = useCallback(() => {
     if (contactsOpen) {
@@ -80,7 +83,12 @@ export function DesktopPage() {
       setDockOpen('pos', false)
       setDockMinimized('pos', true)
     }
-  }, [catalogOpen, contactsOpen, dashboardOpen, inventoryOpen, invoicesOpen, posOpen, purchasesOpen, settingsOpen])
+    if (reportsOpen) {
+      setReportsOpen(false)
+      setDockOpen('reports', false)
+      setDockMinimized('reports', true)
+    }
+  }, [catalogOpen, contactsOpen, dashboardOpen, inventoryOpen, invoicesOpen, posOpen, purchasesOpen, reportsOpen, settingsOpen])
 
   const launchCopilot = useCallback((question?: string | null) => {
     minimizeAllExceptCopilot()
@@ -104,7 +112,7 @@ export function DesktopPage() {
 
   const handleOpenApp = useCallback((id: string) => {
     const minimizeImmediate = (
-      target: 'apps' | 'contacts' | 'catalog' | 'settings' | 'inventory' | 'purchases' | 'invoices' | 'pos' | 'copilot'
+      target: 'apps' | 'contacts' | 'catalog' | 'settings' | 'inventory' | 'purchases' | 'invoices' | 'pos' | 'copilot' | 'reports'
     ) => {
       // Minimize only if the app is currently open; otherwise, leave
       // its minimized state untouched so dots can accumulate.
@@ -162,6 +170,12 @@ export function DesktopPage() {
           setDockOpen('copilot', false)
           setDockMinimized('copilot', true)
         }
+      } else if (target === 'reports') {
+        if (reportsOpen) {
+          setReportsOpen(false)
+          setDockOpen('reports', false)
+          setDockMinimized('reports', true)
+        }
       }
     }
 
@@ -174,6 +188,7 @@ export function DesktopPage() {
       minimizeImmediate('invoices')
       minimizeImmediate('pos')
       minimizeImmediate('copilot')
+      minimizeImmediate('reports')
     } else if (id === 'catalog') {
       minimizeImmediate('apps')
       minimizeImmediate('contacts')
@@ -183,6 +198,7 @@ export function DesktopPage() {
       minimizeImmediate('invoices')
       minimizeImmediate('pos')
       minimizeImmediate('copilot')
+      minimizeImmediate('reports')
     } else if (id === 'settings') {
       minimizeImmediate('apps')
       minimizeImmediate('contacts')
@@ -192,6 +208,7 @@ export function DesktopPage() {
       minimizeImmediate('invoices')
       minimizeImmediate('pos')
       minimizeImmediate('copilot')
+      minimizeImmediate('reports')
     } else if (id === 'inventory') {
       minimizeImmediate('apps')
       minimizeImmediate('contacts')
@@ -201,6 +218,7 @@ export function DesktopPage() {
       minimizeImmediate('invoices')
       minimizeImmediate('pos')
       minimizeImmediate('copilot')
+      minimizeImmediate('reports')
     } else if (id === 'purchases') {
       minimizeImmediate('apps')
       minimizeImmediate('contacts')
@@ -210,6 +228,7 @@ export function DesktopPage() {
       minimizeImmediate('invoices')
       minimizeImmediate('pos')
       minimizeImmediate('copilot')
+      minimizeImmediate('reports')
     } else if (id === 'invoices') {
       minimizeImmediate('apps')
       minimizeImmediate('contacts')
@@ -219,6 +238,7 @@ export function DesktopPage() {
       minimizeImmediate('purchases')
       minimizeImmediate('pos')
       minimizeImmediate('copilot')
+      minimizeImmediate('reports')
     } else if (id === 'pos') {
       minimizeImmediate('apps')
       minimizeImmediate('contacts')
@@ -228,12 +248,24 @@ export function DesktopPage() {
       minimizeImmediate('purchases')
       minimizeImmediate('invoices')
       minimizeImmediate('copilot')
+      minimizeImmediate('reports')
     } else if (id === 'apps') {
       minimizeImmediate('contacts')
       minimizeImmediate('catalog')
       minimizeImmediate('settings')
       minimizeImmediate('inventory')
       minimizeImmediate('purchases')
+      minimizeImmediate('pos')
+      minimizeImmediate('copilot')
+      minimizeImmediate('reports')
+    } else if (id === 'reports') {
+      minimizeImmediate('apps')
+      minimizeImmediate('contacts')
+      minimizeImmediate('catalog')
+      minimizeImmediate('settings')
+      minimizeImmediate('inventory')
+      minimizeImmediate('purchases')
+      minimizeImmediate('invoices')
       minimizeImmediate('pos')
       minimizeImmediate('copilot')
     }
@@ -286,6 +318,12 @@ export function DesktopPage() {
       setDockMinimized('pos', false)
       setDockOpen('pos', true)
       return true
+    } else if (id === 'reports') {
+      setReportsOpen(true)
+      setReportsSignal((n) => n + 1)
+      setDockMinimized('reports', false)
+      setDockOpen('reports', true)
+      return true
     } else if (id === 'copilot') {
       launchCopilot()
       return true
@@ -294,10 +332,13 @@ export function DesktopPage() {
   }, [
     contactsOpen,
     catalogOpen,
+    dashboardOpen,
     settingsOpen,
     inventoryOpen,
     purchasesOpen,
+    invoicesOpen,
     posOpen,
+    reportsOpen,
     copilotOpen,
     launchCopilot,
   ])
@@ -354,6 +395,15 @@ export function DesktopPage() {
           setDashboardOpen(false)
           setDockMinimized('apps', false)
           setDockOpen('apps', false)
+        }}
+      />
+      <ReportsWindow
+        open={reportsOpen}
+        openSignal={reportsSignal}
+        onClose={() => {
+          setReportsOpen(false)
+          setDockMinimized('reports', false)
+          setDockOpen('reports', false)
         }}
       />
       <CopilotWindow

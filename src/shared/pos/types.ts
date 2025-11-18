@@ -8,7 +8,14 @@ export type PosFeature = 'cart' | 'cashRegister' | 'documents' | 'loyalty' | 'in
 
 export type PaymentMethod = 'cash' | 'card' | 'transfer' | 'check' | 'credit'
 
-export type ContactCategory = 'Grossistes' | 'E-commerce' | 'Consignation' | 'Fournisseurs' | 'Équipe'
+export type ContactCategory =
+  | 'Grossistes'
+  | 'E-commerce'
+  | 'Consignation'
+  | 'Fournisseurs'
+  | 'Équipe'
+  | 'Beauty'
+  | 'Prestataire'
 
 export type CashRegisterStatus = 'open' | 'closed'
 
@@ -31,6 +38,7 @@ export type Product = {
   id: string
   name: string
   shopify_name?: string
+  cost?: number
   barcode?: string
   category?: string
   supplier?: string
@@ -46,6 +54,7 @@ export type Product = {
 export type CartLine = {
   product: Product
   quantity: number
+  lineDiscountPct?: number
 }
 
 // Contact Types
@@ -59,6 +68,7 @@ export type Contact = {
   role?: string
   ice?: string
   city?: string
+  address?: string
   initial_balance_mad?: number
   notes?: string
 }
@@ -82,19 +92,19 @@ export type Sale = {
 
 export type SaleLine = {
   id: string
-  sale_id: string
   product_id?: string
   pack_id?: string
   product_name?: string
   quantity: number
   unit_price: number
   total_price: number
-  created_at: string
+  created_at?: string | null
 }
 
 export type SaleWithLines = Sale & {
   lines: SaleLine[]
   contact?: Contact
+  shipping_fee?: number | null
 }
 
 // Cash Register Types
@@ -119,6 +129,8 @@ export type CashMovement = {
   cash_register_id: string
   type: CashMovementType
   amount: number
+  beneficiary?: string | null
+  family?: string | null
   description?: string
   reference_id?: string
   created_at: string
@@ -172,6 +184,19 @@ export type ConsignmentDeclaration = {
   expected_stock: Record<string, number>
   actual_stock: Record<string, number>
   sold_quantities: Record<string, number>
+}
+
+export type ConsignmentAllocation = {
+  id: string
+  contact_id: string
+  product_id: string
+  source_depot: DepotId
+  assigned_quantity: number
+  last_inventory_at?: string | null
+  created_at: string
+  updated_at: string
+  created_by?: string | null
+  updated_by?: string | null
 }
 
 // Shopify Types

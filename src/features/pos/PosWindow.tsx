@@ -10,7 +10,6 @@ import type {
   Contact,
   PaymentMethod,
   SaleWithLines,
-  SaleLine,
 } from '@/shared/pos/types'
 import { POS_DEPOTS } from '@/shared/pos/posConfig'
 import { usePosContext } from '@/shared/pos/usePosContext'
@@ -22,9 +21,11 @@ import { CashRegister } from './components/CashRegister'
 import { CashMovements } from './components/CashMovements'
 import { CashReport } from './components/CashReport'
 import { Cart } from './components/Cart'
-import { formatFr } from '@/shared/utils/number'
+import { coerceNumeric, formatFr } from '@/shared/utils/number'
 import { formatPhoneNumber } from '@/shared/utils/phone'
 import { supabase } from '@/shared/supabase/client'
+import { computeCartTotals, clampPercentage } from '@/shared/pos/cartTotals'
+import { getSalesWithLines, normalizeSaleLineItems } from '@/shared/api/pos'
 
 const KPI_THEME_BASE = {
   value: 'text-slate-600/80',
@@ -62,6 +63,9 @@ const PAYMENT_ICONS: Record<PaymentMethod, string> = {
 const TRANSACTION_TABLE_HEADER_CELL =
   'pt-0 pb-1 leading-[12px] align-middle text-center font-semibold text-slate-600 tracking-[0.04em] text-[11px]'
 
+const SHOPIFY_TETOUAN_HISTORY_START = new Date(Date.UTC(2025, 10, 10, 12, 0, 0)).toISOString()
+const SHOPIFY_HISTORY_CHUNK_SIZE = 500
+
 function formatDateTime(isoString?: string | null) {
   if (!isoString) return 'Non renseigné'
   const date = new Date(isoString)
@@ -80,6 +84,21 @@ type Props = {
 
 type Tab = 'pos' | 'transactions' | 'cash'
 
+type ConsignationStockSummaryRow = {
+  id: string
+  name: string
+  image?: string
+  price?: number
+  quantity: number
+  lastInventoryAt?: string | null
+}
+
+type ConsignationStockSummary = {
+  partner: Contact
+  totals: { quantity: number; references: number }
+  rows: ConsignationStockSummaryRow[]
+}
+
 export function PosWindow({ open, openSignal = 0, onClose }: Props) {
   const [minimized, setMinimized] = useState(false)
   const [restoreKey, setRestoreKey] = useState(0)
@@ -88,6 +107,8 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
   const [productSearchTerm, setProductSearchTerm] = useState('')
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [cashRegister, setCashRegister] = useState<CashRegisterType | null>(null)
+  const isShopifyDepot = selectedDepot === 'shopifyCasa' || selectedDepot === 'shopifyTetouan'
+  const primaryTabLabel = isShopifyDepot ? 'Rapport' : 'Point de Vente'
 
   // Cart state (shared across depot POSes)
   const [cart, setCart] = useState<CartLine[]>([])
@@ -95,6 +116,12 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
   const [notes, setNotes] = useState('')
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash')
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null)
+  const [consignationStockSummary, setConsignationStockSummary] =
+    useState<ConsignationStockSummary | null>(null)
+  const [stockRefreshKey, setStockRefreshKey] = useState(0)
+  if (typeof window !== 'undefined') {
+    ;(window as any).__stockRefreshKey = stockRefreshKey
+  }
 
   const sidebarRef = useRef<HTMLElement | null>(null)
   const [sidebarRect, setSidebarRect] = useState<DOMRect | null>(null)
@@ -186,6 +213,12 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
   }, [open, selectedDepot, activeTab])
 
   useEffect(() => {
+    if (selectedDepot !== 'consignations') {
+      setConsignationStockSummary(null)
+    }
+  }, [selectedDepot])
+
+  useEffect(() => {
     setTransactionPage(1)
   }, [transactionSearchTerm, transactionsPerPage, transactions, selectedDepot])
 
@@ -259,72 +292,127 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
   }
 
   async function fetchTransactions() {
+    const isShopifyDepot = selectedDepot === 'shopifyCasa' || selectedDepot === 'shopifyTetouan'
     setTransactionsLoading(true)
     setTransactionsError(null)
     try {
-      const { data: salesData, error: salesError } = await supabase
-        .from('sales')
-        .select('*')
-        .eq('depot_id', selectedDepot)
-        .order('sale_date', { ascending: false })
-        .limit(50)
+      const fetchFullTetouanHistory = selectedDepot === 'shopifyTetouan'
+      let salesData: any[] = []
+      let normalized: SaleWithLines[] = []
 
-      if (salesError) throw salesError
+      if (fetchFullTetouanHistory) {
+        const allRows: any[] = []
+        let offset = 0
+        while (true) {
+          const { data, error } = await supabase
+            .from('sales')
+            .select('*')
+            .in('depot_id', ['shopifyCasa', 'shopifyTetouan'])
+            .gte('sale_date', SHOPIFY_TETOUAN_HISTORY_START)
+            .order('sale_date', { ascending: false })
+            .range(offset, offset + SHOPIFY_HISTORY_CHUNK_SIZE - 1)
 
-      if (!salesData || salesData.length === 0) {
-        setTransactions([])
-        return
+          if (error) throw error
+          if (!data || data.length === 0) break
+          allRows.push(...data)
+          if (data.length < SHOPIFY_HISTORY_CHUNK_SIZE) break
+          offset += SHOPIFY_HISTORY_CHUNK_SIZE
+        }
+
+        salesData = allRows
+      } else {
+        let salesQuery = supabase
+          .from('sales')
+          .select('*')
+          .order('sale_date', { ascending: false })
+
+        if (isShopifyDepot) {
+          salesQuery = salesQuery.in('depot_id', ['shopifyCasa', 'shopifyTetouan']).limit(100)
+        } else {
+          salesQuery = salesQuery.eq('depot_id', selectedDepot).limit(50)
+        }
+
+        const { data, error } = await salesQuery
+        if (error) throw error
+        salesData = data ?? []
       }
 
-      const saleIds = salesData.map((sale) => sale.id)
-      let linesBySale: Record<string, SaleLine[]> = {}
+      if (fetchFullTetouanHistory) {
+        if (!salesData || salesData.length === 0) {
+          setTransactions([])
+          return
+        }
 
-      if (saleIds.length > 0) {
-        const { data: saleLinesData, error: saleLinesError } = await supabase
-          .from('sale_lines')
-          .select('*')
-          .in('sale_id', saleIds)
+        const saleIds = salesData.map((sale) => sale.id)
+        let shippingFeeBySale: Record<string, number | null> = {}
 
-        if (saleLinesError) throw saleLinesError
+        if (saleIds.length > 0) {
+          const { data: shipmentsData, error: shipmentsError } = await supabase
+            .from('shopify_shipments')
+            .select('sale_id, shipping_fee')
+            .in('sale_id', saleIds)
 
-        if (saleLinesData) {
-          linesBySale = saleLinesData.reduce<Record<string, SaleLine[]>>((acc, line) => {
-            if (!acc[line.sale_id]) acc[line.sale_id] = []
-            acc[line.sale_id].push(line as SaleLine)
-            return acc
-          }, {})
+          if (shipmentsError) throw shipmentsError
+
+          if (shipmentsData) {
+            shippingFeeBySale = shipmentsData.reduce<Record<string, number | null>>((acc, shipment) => {
+              acc[shipment.sale_id] = coerceNumeric(shipment.shipping_fee)
+              return acc
+            }, {})
+          }
+        }
+
+        const contactIds = Array.from(
+          new Set(salesData.map((sale) => sale.contact_id).filter((id): id is string => Boolean(id)))
+        )
+
+        let contactsById: Record<string, Contact> = {}
+
+        if (contactIds.length > 0) {
+          const { data: contactsData, error: contactsError } = await supabase
+            .from('contacts')
+            .select('*')
+            .in('id', contactIds)
+
+          if (contactsError) throw contactsError
+
+          if (contactsData) {
+            contactsById = contactsData.reduce<Record<string, Contact>>((acc, contact) => {
+              acc[contact.id] = contact as Contact
+              return acc
+            }, {})
+          }
+        }
+
+        normalized = salesData.map((sale) => ({
+          ...sale,
+          lines: normalizeSaleLineItems(sale.line_items, sale.id),
+          contact: sale.contact_id ? contactsById[sale.contact_id] : undefined,
+          shipping_fee: shippingFeeBySale[sale.id] ?? null,
+        }))
+      } else {
+        const depotIds = (isShopifyDepot ? ['shopifyCasa', 'shopifyTetouan'] : [selectedDepot]) as DepotId[]
+        normalized = await getSalesWithLines({ depotIds, limit: isShopifyDepot ? 100 : 50 })
+        if (normalized.length === 0) {
+          setTransactions([])
+          return
         }
       }
 
-      const contactIds = Array.from(
-        new Set(salesData.map((sale) => sale.contact_id).filter((id): id is string => Boolean(id)))
-      )
-
-      let contactsById: Record<string, Contact> = {}
-
-      if (contactIds.length > 0) {
-        const { data: contactsData, error: contactsError } = await supabase
-          .from('contacts')
-          .select('*')
-          .in('id', contactIds)
-
-        if (contactsError) throw contactsError
-
-        if (contactsData) {
-          contactsById = contactsData.reduce<Record<string, Contact>>((acc, contact) => {
-            acc[contact.id] = contact as Contact
-            return acc
-          }, {})
+      const filteredByDepot = normalized.filter((sale) => {
+        if (!isShopifyDepot) {
+          return sale.depot_id === selectedDepot
         }
-      }
+        const fee = sale.shipping_fee
+        if (fee === null || fee === undefined || Number.isNaN(fee)) {
+          return sale.depot_id === selectedDepot
+        }
+        const cents = Math.round(fee * 100)
+        const isRounded = cents % 100 === 0
+        return selectedDepot === 'shopifyCasa' ? isRounded : !isRounded
+      })
 
-      const normalized: SaleWithLines[] = salesData.map((sale) => ({
-        ...sale,
-        lines: (linesBySale[sale.id] || []).sort((a, b) => a.created_at.localeCompare(b.created_at)),
-        contact: sale.contact_id ? contactsById[sale.contact_id] : undefined,
-      }))
-
-      setTransactions(normalized)
+      setTransactions(filteredByDepot)
     } catch (error) {
       console.error('Error fetching transactions:', error)
       setTransactionsError("Impossible de récupérer les transactions pour le moment.")
@@ -352,14 +440,15 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
     })
   }
 
-  function handleUpdateQuantity(productId: string, delta: number) {
-    setCart((prev) => {
-      return prev
-        .map((line) =>
-          line.product.id === productId ? { ...line, quantity: Math.max(1, line.quantity + delta) } : line
-        )
-        .filter((line) => line.quantity > 0)
-    })
+  function handleUpdateQuantity(productId: string, quantity: number) {
+    setCart((prev) =>
+      prev.map((line) => {
+        if (line.product.id !== productId) return line
+        const parsedQuantity = Number.isFinite(quantity) ? quantity : line.quantity
+        const nextQuantity = Math.max(1, Math.round(parsedQuantity || 1))
+        return { ...line, quantity: nextQuantity }
+      })
+    )
   }
 
   function handleRemoveLine(productId: string) {
@@ -370,6 +459,16 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
     setCart([])
     setDiscountPct(0)
     setNotes('')
+  }
+
+  function handleSetLineDiscount(productId: string, discountPct: number | null) {
+    setCart((prev) =>
+      prev.map((line) => {
+        if (line.product.id !== productId) return line
+        const nextPct = discountPct && discountPct > 0 ? clampPercentage(discountPct) : undefined
+        return { ...line, lineDiscountPct: nextPct }
+      })
+    )
   }
 
   async function handleCheckout() {
@@ -384,9 +483,30 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
     }
 
     try {
-      const subtotal = cart.reduce((sum, line) => sum + (line.product.price || 0) * line.quantity, 0)
-      const discountAmount = subtotal * (Math.min(Math.max(discountPct, 0), 100) / 100)
-      const total = Math.max(0, subtotal - discountAmount)
+      const totals = computeCartTotals({
+        cart,
+        contact: selectedContact,
+        depotId: selectedDepot,
+        manualDiscountPct: discountPct,
+      })
+      const { subtotal, totalDiscountAmount, total } = totals
+
+      const now = new Date().toISOString()
+      const createLineId = () =>
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+
+      const lineItems = cart.map((line) => ({
+        id: createLineId(),
+        product_id: line.product.isPack ? null : line.product.id,
+        pack_id: line.product.isPack ? line.product.id : null,
+        product_name: line.product.name,
+        quantity: line.quantity,
+        unit_price: line.product.price || 0,
+        total_price: (line.product.price || 0) * line.quantity,
+        created_at: now,
+      }))
 
       const { data: sale, error: saleError } = await supabase
         .from('sales')
@@ -394,30 +514,19 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
           depot_id: selectedDepot,
           contact_id: selectedContact?.id || null,
           subtotal_amount: subtotal,
-          discount_amount: discountAmount,
+          discount_amount: totalDiscountAmount,
           total_amount: total,
           payment_method: paymentMethod,
           notes: notes || null,
-          sale_date: new Date().toISOString(),
+          sale_date: now,
+          line_items: lineItems,
         })
         .select()
         .single()
 
       if (saleError) throw saleError
 
-      const saleLines = cart.map((line) => ({
-        sale_id: sale.id,
-        product_id: line.product.isPack ? null : line.product.id,
-        pack_id: line.product.isPack ? line.product.id : null,
-        product_name: line.product.name,
-        quantity: line.quantity,
-        unit_price: line.product.price || 0,
-        total_price: (line.product.price || 0) * line.quantity,
-      }))
-
-      const { error: linesError } = await supabase.from('sale_lines').insert(saleLines)
-
-      if (linesError) throw linesError
+      setStockRefreshKey((key) => key + 1)
 
       const saleReference = sale.sale_number?.trim()
         ? sale.sale_number
@@ -562,25 +671,29 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
       case 'sabaya':
         return (
           <SabayaPOS
+            key={`sabaya-${stockRefreshKey}`}
             selectedContact={selectedContact}
             onSelectContact={setSelectedContact}
             onAddToCart={handleAddToCart}
             searchTerm={productSearchTerm}
             onSearchTermChange={setProductSearchTerm}
+            stockRefreshKey={stockRefreshKey}
           />
         )
       case 'charifa':
         return (
           <CharifaBeautyPOS
+            key={`charifa-${stockRefreshKey}`}
             selectedContact={selectedContact}
             onSelectContact={setSelectedContact}
             onAddToCart={handleAddToCart}
             searchTerm={productSearchTerm}
             onSearchTermChange={setProductSearchTerm}
+            stockRefreshKey={stockRefreshKey}
           />
         )
       case 'consignations':
-        return <ConsignationPOS />
+        return <ConsignationPOS onPartnerStockChange={setConsignationStockSummary} />
       case 'shopifyCasa':
         return <ShopifyPOS depotId="shopifyCasa" />
       case 'shopifyTetouan':
@@ -669,6 +782,8 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
       setTransactionPage((prev) => Math.min(totalTransactionPages, prev + 1))
     }
 
+    const showShippingColumn = selectedDepot === 'shopifyCasa' || selectedDepot === 'shopifyTetouan'
+
     return (
       <div className="space-y-5">
         {noMatchingTransactions ? (
@@ -689,7 +804,9 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
               <thead className="text-slate-500">
                 <tr>
                   <th className={`px-4 ${TRANSACTION_TABLE_HEADER_CELL} rounded-l-2xl`}>Date</th>
-                  <th className={`px-4 ${TRANSACTION_TABLE_HEADER_CELL}`}>Type</th>
+                  <th className={`px-4 ${TRANSACTION_TABLE_HEADER_CELL}`}>
+                    {showShippingColumn ? 'Livraison' : 'Type'}
+                  </th>
                   <th className={`px-4 ${TRANSACTION_TABLE_HEADER_CELL}`}>Client</th>
                   <th className={`px-4 ${TRANSACTION_TABLE_HEADER_CELL}`}>Paiement</th>
                   <th className={`px-4 ${TRANSACTION_TABLE_HEADER_CELL}`}>Articles</th>
@@ -749,9 +866,20 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
                         </div>
                       </td>
                       <td className={typeCell}>
-                        <span className="inline-flex items-center rounded-full bg-white/50 px-2 py-0.5 text-[8px] font-semibold uppercase tracking-[0.14em] text-slate-500 ring-1 ring-slate-200/50">
-                          Vente
-                        </span>
+                        {showShippingColumn ? (
+                          <div className="flex flex-col items-center">
+                            <span className="text-[11px] font-semibold text-slate-700">
+                              {sale.shipping_fee !== null && sale.shipping_fee !== undefined
+                                ? `${formatFr(sale.shipping_fee, 2)} DH`
+                                : '—'}
+                            </span>
+                            <span className="text-[8px] uppercase tracking-[0.2em] text-slate-400">Par commande</span>
+                          </div>
+                        ) : (
+                          <span className="inline-flex items-center rounded-full bg-white/50 px-2 py-0.5 text-[8px] font-semibold uppercase tracking-[0.14em] text-slate-500 ring-1 ring-slate-200/50">
+                            Vente
+                          </span>
+                        )}
                       </td>
                       <td className={`${baseCell} whitespace-normal`}>
                         <p className="text-[10px] font-medium text-slate-700">{contactName}</p>
@@ -882,7 +1010,7 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
 
   return (
     <MacWindow
-      title="Point de Vente"
+      title={primaryTabLabel}
       dockId="pos"
       restoreSignal={restoreKey}
       centerVertically
@@ -952,6 +1080,7 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
             >
               <Cart
                 cart={cart}
+                depotId={selectedDepot}
                 discountPct={discountPct}
                 notes={notes}
                 paymentMethod={paymentMethod}
@@ -970,6 +1099,7 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
                 }))}
                 onUpdateQuantity={handleUpdateQuantity}
                 onRemoveLine={handleRemoveLine}
+                onSetLineDiscount={handleSetLineDiscount}
                 onSetDiscount={setDiscountPct}
                 onSetNotes={setNotes}
                 onSetPaymentMethod={setPaymentMethod}
@@ -984,6 +1114,80 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
             </div>
           </aside>
         )}
+        {!isFullscreen &&
+          selectedDepot === 'consignations' &&
+          activeTab === 'pos' &&
+          consignationStockSummary &&
+          consignationStockSummary.rows.length > 0 && (
+            <aside
+              className="absolute right-[-269px] top-[60%] -translate-y-1/2 w-[258px] z-10"
+              aria-label="Stock partenaire consignation"
+            >
+              <div
+                className="rounded-2xl bg-white/85 px-3.5 pt-4 pb-3 shadow-lg backdrop-blur"
+                style={{
+                  border: '1px solid rgba(255, 255, 255, 0.35)',
+                  boxShadow: '0 10px 26px rgba(15, 23, 42, 0.18)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <div>
+                    <p className="text-[9px] font-semibold uppercase tracking-[0.2em] text-slate-400">
+                      Stock prêté
+                    </p>
+                    <p className="text-[13px] font-semibold text-slate-700">
+                      {consignationStockSummary.partner.full_name}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[18px] font-semibold text-slate-700 leading-tight">
+                      {formatFr(consignationStockSummary.totals.quantity, 0)} pcs
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      {consignationStockSummary.totals.references} réf.
+                    </p>
+                  </div>
+                </div>
+                <div className="space-y-1.5 max-h-[50vh] overflow-y-auto pr-1">
+                  {consignationStockSummary.rows.slice(0, 4).map((row) => (
+                    <article
+                      key={row.id}
+                      className="flex items-center gap-2 rounded-xl border border-white/60 bg-white/95 px-2.5 py-2 shadow-sm"
+                    >
+                      <div className="h-9 w-9 flex-shrink-0 overflow-hidden rounded-lg bg-slate-100">
+                        {row.image ? (
+                          <img src={row.image} alt={row.name} className="h-full w-full object-cover" />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-slate-400">
+                            <span className="msr text-[14px]">inventory_2</span>
+                          </div>
+                        )}
+                      </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[11px] font-medium text-slate-700 truncate">{row.name}</p>
+                          <p className="text-[10px] text-slate-500">{formatFr(row.price || 0, 2)} DH</p>
+                        </div>
+                        <div className="text-right">
+                          <p className="text-[12px] font-semibold text-slate-700">{formatFr(row.quantity, 0)}</p>
+                          <p className="text-[9px] text-slate-500">
+                            {row.lastInventoryAt
+                              ? new Intl.DateTimeFormat('fr-FR', { dateStyle: 'medium' }).format(
+                                new Date(row.lastInventoryAt)
+                              )
+                            : 'Jamais déclaré'}
+                        </p>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+                {consignationStockSummary.rows.length > 4 && (
+                  <p className="mt-2 text-[10px] text-slate-500 text-center">
+                    +{consignationStockSummary.rows.length - 4} autres références
+                  </p>
+                )}
+              </div>
+            </aside>
+          )}
 
         <div className="relative h-full -mr-4 overflow-hidden pt-2">
           <section className="relative h-full">
@@ -1003,7 +1207,7 @@ export function PosWindow({ open, openSignal = 0, onClose }: Props) {
                           : 'text-slate-700 hover:bg-black/10'
                       }`}
                     >
-                      Point de Vente
+                      {primaryTabLabel}
                     </button>
                     <button
                       onClick={() => setActiveTab('transactions')}

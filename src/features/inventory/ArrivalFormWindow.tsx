@@ -4,6 +4,7 @@ import { MacWindow } from '@/shared/components/window/MacWindow'
 import { Select, type Option } from '@/shared/components/Select'
 import { NumberInput } from '@/shared/components/NumberInput'
 import { formatFr } from '@/shared/utils/number'
+import { supabase } from '@/shared/supabase/client'
 
 type ArrivalType = 'order' | 'return'
 type ArrivalStage =
@@ -29,6 +30,7 @@ type ProductOption = {
   sku?: string
   cost?: number
   price?: number
+  supplier?: string
 }
 
 type ArrivalFormState = {
@@ -56,6 +58,7 @@ type ArrivalFormState = {
   costMaritimeTransport: number
   costPackaging: number
   costUnits: number
+  shipmentId?: string
 }
 
 export type ArrivalFormResult = ArrivalFormState & {
@@ -96,66 +99,102 @@ type CostCalculatorState = {
   units: number
 }
 
-const SUPPLIER_STORAGE_KEYS = ['contacts_all', 'contacts_extra'] as const
 const SUPPLIER_CATEGORY_REGEX = /fourn/i
-const ORDER_REFERENCE_STORAGE_KEY = 'inventory_arrival_ref_v1'
 
 function safeLocaleCompare(a: string, b: string): number {
   return a.localeCompare(b, 'fr', { sensitivity: 'base', numeric: true })
 }
 
-function readSupplierOptions(): Option[] {
-  if (typeof window === 'undefined') return []
+const normalizeSupplierKey = (value?: string | null): string => {
+  if (typeof value !== 'string') return ''
+  return value.trim().toLowerCase()
+}
+
+const mapSupplierRowsToOptions = (rows: any[]): Option[] => {
   const seen = new Map<string, Option>()
-  SUPPLIER_STORAGE_KEYS.forEach((key) => {
-    try {
-      const raw = localStorage.getItem(key)
-      if (!raw) return
-      const parsed = JSON.parse(raw)
-      if (!Array.isArray(parsed)) return
-      parsed.forEach((entry: any) => {
-        const category = String(entry?.categorie ?? '').toLowerCase()
-        if (!SUPPLIER_CATEGORY_REGEX.test(category)) return
-        const rawId = entry?.id ?? entry?.email ?? entry?.tel
-        if (!rawId) return
-        const id = String(rawId)
-        if (!id.trim()) return
-        const labelParts = [entry?.nom, entry?.societe]
-          .map((part) => (typeof part === 'string' ? part.trim() : ''))
-          .filter(Boolean)
-        const label = labelParts.length ? labelParts.join(' · ') : id
-        if (!seen.has(id)) {
-          seen.set(id, { value: id, label })
-        }
-      })
-    } catch {
-      /* ignore malformed storage */
+  rows.forEach((entry) => {
+    const category = String(entry?.type ?? entry?.category ?? entry?.categorie ?? '').toLowerCase()
+    if (!SUPPLIER_CATEGORY_REGEX.test(category)) return
+    const rawId = entry?.id ?? entry?.email ?? entry?.tel ?? entry?.phone ?? entry?.uuid
+    const id = typeof rawId === 'string' ? rawId.trim() : rawId ? String(rawId) : ''
+    if (!id) return
+    const labelParts = [entry?.display_name ?? entry?.full_name ?? entry?.nom, entry?.company_name ?? entry?.company ?? entry?.societe]
+      .map((part) => (typeof part === 'string' ? part.trim() : ''))
+      .filter(Boolean)
+    const label = labelParts.length ? labelParts.join(' · ') : id
+    if (!label) return
+    const key = id || label.toLowerCase()
+    if (!seen.has(key)) {
+      seen.set(key, { value: id, label })
     }
   })
   return Array.from(seen.values()).sort((a, b) => safeLocaleCompare(a.label, b.label))
 }
 
-function generateAutoReference(): string {
-  if (typeof window === 'undefined') {
-    const now = new Date()
-    return `PO-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getTime()).slice(-3)}`
+const fallbackArrivalReference = (): string => {
+  const now = new Date()
+  const dateToken = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`
+  return `PO-${dateToken}-${String(now.getTime()).slice(-3)}`
+}
+
+const ARRIVAL_REFERENCE_RPC_CACHE_KEY = 'inventory:arrival-reference-rpc-disabled'
+const ARRIVAL_REFERENCE_RPC_ENABLED = import.meta.env?.VITE_ENABLE_ARRIVAL_REFERENCE_RPC === 'true'
+const arrivalReferenceRpcState = {
+  initialized: false,
+  supported: true,
+}
+
+function isArrivalReferenceRpcSupported(): boolean {
+  if (!ARRIVAL_REFERENCE_RPC_ENABLED) return false
+  if (arrivalReferenceRpcState.initialized) return arrivalReferenceRpcState.supported
+  arrivalReferenceRpcState.initialized = true
+  if (typeof window !== 'undefined' && window.sessionStorage) {
+    try {
+      const cached = window.sessionStorage.getItem(ARRIVAL_REFERENCE_RPC_CACHE_KEY)
+      arrivalReferenceRpcState.supported = cached !== 'unsupported'
+    } catch {
+      arrivalReferenceRpcState.supported = true
+    }
+  }
+  return arrivalReferenceRpcState.supported
+}
+
+function markArrivalReferenceRpcUnsupported() {
+  arrivalReferenceRpcState.initialized = true
+  arrivalReferenceRpcState.supported = false
+  if (typeof window !== 'undefined' && window.sessionStorage) {
+    try {
+      window.sessionStorage.setItem(ARRIVAL_REFERENCE_RPC_CACHE_KEY, 'unsupported')
+    } catch {
+      // ignore write errors (private mode, etc.)
+    }
+  }
+}
+
+function isMissingArrivalReferenceRpcError(error: any): boolean {
+  if (!error) return false
+  if (error.code === 'PGRST202' || error.code === 'PGRST201') return true
+  if (typeof error?.message === 'string' && /generate_arrival_reference/i.test(error.message)) return true
+  return error?.status === 404
+}
+
+async function requestNextArrivalReference(): Promise<string> {
+  if (!isArrivalReferenceRpcSupported()) {
+    return fallbackArrivalReference()
   }
   try {
-    const now = new Date()
-    const dateToken = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`
-    const raw = localStorage.getItem(ORDER_REFERENCE_STORAGE_KEY)
-    let counter = 1
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object' && parsed.date === dateToken) {
-        counter = Number(parsed.counter ?? 0) + 1
-      }
+    const { data, error } = await supabase.rpc('generate_arrival_reference')
+    if (error) throw error
+    if (typeof data === 'string' && data.trim()) return data
+    return fallbackArrivalReference()
+  } catch (error) {
+    if (isMissingArrivalReferenceRpcError(error)) {
+      markArrivalReferenceRpcUnsupported()
+      console.warn('[ArrivalForm] RPC de référence indisponible, utilisation du fallback local.')
+    } else {
+      console.error('[ArrivalForm] Référence auto indisponible.', error)
     }
-    const payload = { date: dateToken, counter }
-    localStorage.setItem(ORDER_REFERENCE_STORAGE_KEY, JSON.stringify(payload))
-    return `PO-${dateToken}-${String(counter).padStart(3, '0')}`
-  } catch {
-    return `PO-${Date.now()}`
+    return fallbackArrivalReference()
   }
 }
 
@@ -251,6 +290,7 @@ export function ArrivalFormWindow({ open, depots, products, defaultDepotId, onCl
     costMaritimeTransport: 0,
     costPackaging: 0,
     costUnits: 0,
+    shipmentId: undefined,
   }))
   const [showCalculator, setShowCalculator] = useState(false)
   const [errors, setErrors] = useState<{ productId?: string; quantities?: string; supplierId?: string }>({})
@@ -260,13 +300,42 @@ export function ArrivalFormWindow({ open, depots, products, defaultDepotId, onCl
 
   useEffect(() => {
     if (!open) return
-    const options = readSupplierOptions()
-    setSupplierOptions(options)
+    const columnSets = [
+      'id,display_name,company_name,type,email,phone',
+      'id,full_name,company,category,email,phone',
+    ]
+    let cancelled = false
+    const loadSuppliers = async () => {
+      for (let index = 0; index < columnSets.length; index += 1) {
+        const columns = columnSets[index]
+        const { data, error } = await supabase
+          .from('contacts')
+          .select(columns)
+          .order('display_name', { ascending: true })
+        if (error) {
+          const missingColumn = error.code === '42703'
+          if (missingColumn && index < columnSets.length - 1) {
+            console.warn('[ArrivalForm] Colonnes contact indisponibles, nouvelle tentative.', { columns, error })
+            continue
+          }
+          console.error('[ArrivalForm] Impossible de charger les fournisseurs.', error)
+          if (!cancelled) setSupplierOptions([])
+          return
+        }
+        if (!cancelled) {
+          setSupplierOptions(mapSupplierRowsToOptions(data ?? []))
+        }
+        return
+      }
+    }
+    void loadSuppliers()
+    return () => {
+      cancelled = true
+    }
   }, [open])
 
   useEffect(() => {
     if (!open) return
-    const defaultSupplier = supplierOptions[0] ?? null
     if (initialValue) {
       const {
         id,
@@ -319,9 +388,9 @@ export function ArrivalFormWindow({ open, depots, products, defaultDepotId, onCl
         stage: 'draft',
         productId: products[0]?.id ?? '',
         depotQuantities: buildDepotQuantities(),
-        supplierId: defaultSupplier?.value ?? '',
-        supplierName: defaultSupplier?.label ?? '',
-        orderReference: generateAutoReference(),
+        supplierId: '',
+        supplierName: '',
+        orderReference: '',
         unitCost: products[0]?.cost ?? 0,
         expectedDate: '',
         reason: '',
@@ -339,11 +408,29 @@ export function ArrivalFormWindow({ open, depots, products, defaultDepotId, onCl
         costMaritimeTransport: 0,
         costPackaging: 0,
         costUnits: 0,
+        shipmentId: undefined,
       })
       setEditingId(null)
     }
     setErrors({})
-  }, [open, products, buildDepotQuantities, supplierOptions, initialValue, arrivalDepots])
+  }, [open, products, buildDepotQuantities, initialValue, arrivalDepots])
+
+  useEffect(() => {
+    if (!open) return
+    if (initialValue) return
+    if (form.orderReference && form.orderReference.trim()) return
+    let cancelled = false
+    const assignReference = async () => {
+      const reference = await requestNextArrivalReference()
+      if (!cancelled) {
+        setForm((prev) => ({ ...prev, orderReference: reference }))
+      }
+    }
+    void assignReference()
+    return () => {
+      cancelled = true
+    }
+  }, [open, initialValue, form.orderReference])
 
   const productOptions = useMemo<Option[]>(() => {
     return products.map((p) => ({
@@ -351,6 +438,51 @@ export function ArrivalFormWindow({ open, depots, products, defaultDepotId, onCl
       label: [p.name, p.category].filter(Boolean).join(' · '),
     }))
   }, [products])
+
+  const selectedProduct = useMemo(() => {
+    return products.find((product) => product.id === form.productId)
+  }, [products, form.productId])
+
+  const matchSupplierOption = useCallback(
+    (value?: string | null) => {
+      const normalized = normalizeSupplierKey(value)
+      if (!normalized) return undefined
+      const equals = (input?: string) => normalizeSupplierKey(input) === normalized
+      const partialMatch = (input?: string) => {
+        const token = normalizeSupplierKey(input)
+        if (!token) return false
+        return token === normalized || token.includes(normalized) || normalized.includes(token)
+      }
+      return supplierOptions.find((option) => {
+        if (equals(option.label) || equals(option.value)) return true
+        if (partialMatch(option.label) || partialMatch(option.value)) return true
+        const segments = option.label
+          .split('·')
+          .map((segment) => normalizeSupplierKey(segment))
+          .filter(Boolean)
+        return segments.some((segment) => segment === normalized || segment.includes(normalized) || normalized.includes(segment))
+      })
+    },
+    [supplierOptions]
+  )
+
+  useEffect(() => {
+    if (!open) return
+    if (initialValue) return
+    if (!supplierOptions.length) return
+    setForm((prev) => {
+      if (prev.supplierId) return prev
+      const preferred =
+        (selectedProduct?.supplier && matchSupplierOption(selectedProduct.supplier)) ?? supplierOptions[0] ?? null
+      if (!preferred) return prev
+      if (prev.supplierId === preferred.value && prev.supplierName === preferred.label) return prev
+      return {
+        ...prev,
+        supplierId: preferred.value,
+        supplierName: preferred.label,
+      }
+    })
+  }, [open, initialValue, supplierOptions, selectedProduct, matchSupplierOption])
 
   const stageOptions = useMemo(() => {
     if (form.type === 'order') return orderStages
@@ -560,8 +692,18 @@ export function ArrivalFormWindow({ open, depots, products, defaultDepotId, onCl
                       const nextId = value as ArrivalFormState['productId']
                       updateField('productId', nextId)
                       const matched = products.find((p) => p.id === nextId)
-                      if (matched && typeof matched.cost === 'number' && matched.cost >= 0) {
-                        updateField('unitCost', matched.cost)
+                      if (matched) {
+                        if (typeof matched.cost === 'number' && matched.cost >= 0) {
+                          updateField('unitCost', matched.cost)
+                        }
+                        const suggestedSupplier = matchSupplierOption(matched.supplier)
+                        if (suggestedSupplier) {
+                          setForm((prev) => ({
+                            ...prev,
+                            supplierId: suggestedSupplier.value,
+                            supplierName: suggestedSupplier.label,
+                          }))
+                        }
                       }
                     }}
                     options={productOptions.length ? productOptions : [{ value: '', label: 'Aucun produit disponible' }]}

@@ -37,14 +37,14 @@ The script performs the following steps:
 3. Derives deterministic UUIDs from Shopify IDs so rerunning the sync updates existing rows instead of duplicating orders.
 4. Upserts/updates :
    - `public.products` (basic catalogue data, incluant le champ `shopify_name`).
-   - `public.sales` and related `public.sale_lines`.
+   - `public.sales` (colonnes financières + champ `line_items` JSON).
    - `public.packs` (mise à jour du champ `shopify_name` sur les packs appariés).
    - `public.shopify_shipments` (shipping address, shipping lines, shipping fees, shipping zone, shipping postal code, fulfillments, tracking numbers, raw order JSON).
 
 If you maintain separate depots per region, override `SHOPIFY_DEFAULT_DEPOT`.
 
 ## Manual verification
-1. In Supabase Studio, confirm new rows exist in `products`, `sales`, `sale_lines`, and `shopify_shipments` (vérifier `shipping_fee`, `shipping_zone`, `shipping_postal_code`).
+1. In Supabase Studio, confirm new rows exist in `products`, `sales` (avec `line_items` renseigné), et `shopify_shipments` (vérifier `shipping_fee`, `shipping_zone`, `shipping_postal_code`).
 2. In the desktop app, open the Shopify POS window and ensure recent orders appear.
 3. Spot-check a few orders: totals, customer names, and shipment tracking should match Shopify.
 
